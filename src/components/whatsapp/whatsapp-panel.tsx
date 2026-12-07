@@ -1,15 +1,16 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2, Send, ChevronUp, MessageCircle, AlertTriangle, Paperclip, X, FileText, Download, Pencil, Trash2, Check, CheckCheck, Mic } from "lucide-react";
+import { Loader2, Send, ChevronUp, MessageCircle, AlertTriangle, Maximize2, Paperclip, X, FileText, Download, Pencil, Trash2, Check, CheckCheck, Mic } from "lucide-react";
 import { Button, Textarea, Select, Badge, Dialog } from "@/components/ui";
 import { AudioRecordButton } from "@/components/ui/audio-record-button";
 import { api } from "@/lib/client";
 import { MediaOverlay } from "@/components/media/media-overlay";
-import { LayoutTemplate } from "lucide-react";
+import { NotepadText } from "lucide-react";
 import { MessageBody } from "@/components/messaging/message-body";
 import { cn, formatIST } from "@/lib/utils";
-import { isStatusStale, STATUS_STALE_MINUTES } from "@/lib/message-display";
+import { isImageTooLargeToShow, isStatusStale, megabytes, STATUS_STALE_MINUTES } from "@/lib/message-display";
+import { explainWhatsAppFailure } from "@/lib/whatsapp-error";
 
 /** How often an open thread re-checks for new messages and delivery status.
  *  Meta usually confirms within seconds, so this is the difference between a
@@ -19,8 +20,8 @@ const THREAD_POLL_MS = 8000;
 import type { MessageDTO } from "@/lib/types";
 import { isVoiceNoteMime, transcriptText } from "@/lib/voice-note";
 import { TemplatePicker } from "@/components/messaging/template-picker";
+import { LinkPicker } from "@/components/messaging/link-picker";
 import { MetaTemplatePicker, type MetaTemplateSend } from "@/components/whatsapp/meta-template-picker";
-import { PackagePicker } from "@/components/messaging/package-picker";
 import { AttachmentPicker, type AttachmentSelection } from "@/components/messaging/attachment-picker";
 import { personalizeTemplate } from "@/lib/message-templates";
 
@@ -109,6 +110,16 @@ interface ThreadResponse {
    * also a WhatsApp number — outranks the org default so they don't send
    * from a line that isn't theirs without noticing. */
   myNumberId: string | null;
+  /** Does the guest's number have a WhatsApp account? null = we could not
+   *  check. Advisory only — see lib/whatsapp-presence.ts. */
+  guestOnWhatsApp?: boolean | null;
+  /** Set when this guest wrote to the official Cloud API number: replies go
+   *  back on that line and no other, for everyone. Unlike the soft
+   *  number-switch warning, the server refuses anything else. */
+  replyLine?: { numberId: string | null; phoneNumber: string | null; label: string; canSend: boolean; locked: boolean } | null;
+  /** May this person use Meta's approved templates? Admin-editable — see
+   *  lib/role-access.ts. */
+  canUseMetaTemplates?: boolean;
 }
 
 function humanSize(bytes: number): string {
@@ -146,6 +157,33 @@ function DeliveryTicks({ status, sentAt }: { status: string; sentAt: string }) {
  * Meta only pushes delivery status and offers no way to query it afterwards,
  * so a message that ages out here can never be resolved.
  */
+/**
+ * Why a message failed, beside the badge.
+ *
+ * A bare red "Failed" read identically for a number with no WhatsApp account,
+ * a marketing cap, a closed 24-hour window and a gateway outage — and only
+ * some of those are worth a rep's time. The code is shown because it is what
+ * Meta's own documentation is indexed by, and the line beside it is what to
+ * do about it. The provider's raw words stay in the tooltip.
+ */
+function FailureReason({ errorDetail }: { errorDetail: string | null | undefined }) {
+  const failure = explainWhatsAppFailure(errorDetail);
+  if (!failure) return null;
+  return (
+    <div
+      className="mt-1 flex items-start gap-1.5 rounded border border-destructive/20 bg-destructive/5 px-2 py-1 text-[11px] text-destructive"
+      title={failure.raw}
+    >
+      <AlertTriangle className="mt-px h-3 w-3 shrink-0" />
+      <span className="min-w-0">
+        {failure.code && <span className="font-mono font-medium">{failure.code}</span>}
+        {failure.code && " · "}
+        {failure.summary}
+      </span>
+    </div>
+  );
+}
+
 function UnconfirmedBadge() {
   return (
     <Badge
@@ -177,8 +215,9 @@ function QuotedReply({ replyTo }: { replyTo: NonNullable<MessageDTO["replyTo"]> 
 
 function Attachment({ attachment }: { attachment: NonNullable<MessageDTO["attachment"]> }) {
   const [overlay, setOverlay] = useState(false);
+  const tooLarge = isImageTooLargeToShow(attachment.mimeType, attachment.sizeBytes);
 
-  if (attachment.mimeType.startsWith("image/")) {
+  if (attachment.mimeType.startsWith("image/") && !tooLarge) {
     return (
       <>
       {/* Opens over the thread rather than in a new tab: a photo is a glance,
@@ -204,8 +243,8 @@ function Attachment({ attachment }: { attachment: NonNullable<MessageDTO["attach
     // eslint-disable-next-line jsx-a11y/media-has-caption
     return <audio controls src={`/api/files/${attachment.id}?inline=1`} className="mb-1 h-9 w-full min-w-0 max-w-full" />;
   }
-  // Everything else (documents, and video which has no dedicated player here)
-  // renders as a download chip.
+  // Everything else (documents, video which has no dedicated player here, and
+  // images too large to draw) renders as a download chip.
   return (
     <a
       href={`/api/files/${attachment.id}`}
@@ -213,7 +252,15 @@ function Attachment({ attachment }: { attachment: NonNullable<MessageDTO["attach
     >
       <FileText className="h-4 w-4 shrink-0 text-brand-600" />
       {/* min-w-0 so a long filename actually truncates rather than stretching the chip. */}
-      <span className="min-w-0 truncate">{attachment.filename}</span>
+      <span className="min-w-0">
+        <span className="block truncate">{attachment.filename}</span>
+        {/* On its own line: beside the name, a phone had room for neither. */}
+        {tooLarge && (
+          <span className="block text-[11px] text-muted-foreground">
+            {megabytes(attachment.sizeBytes!)}, too large to preview
+          </span>
+        )}
+      </span>
       <Download className="ml-auto h-3.5 w-3.5 shrink-0 text-muted-foreground" />
     </a>
   );
@@ -262,6 +309,7 @@ export function WhatsAppPanel({
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [body, setBody] = useState("");
+  const [composerOpen, setComposerOpen] = useState(false);
   const [attachment, setAttachment] = useState<AttachmentSelection | null>(null);
   const [attachNote, setAttachNote] = useState<string | null>(null);
   const [uploadCategory, setUploadCategory] = useState<string | null>(null);
@@ -299,10 +347,13 @@ export function WhatsAppPanel({
       // ahead of every other preference including a rep's own earlier switch:
       // the picker is hidden for it, so a stale selection would otherwise send
       // from a line the page is no longer offering.
-      const cloudApiLock =
-        res.establishedNumber?.integration === "cloud_api" && res.establishedNumber.selectable
-          ? res.establishedNumber.id
-          : null;
+      // replyLine is the server's answer to "which line did this guest write
+      // to", and it wins over every other preference — including a rep's own
+      // earlier switch. Previously this asked whether the established line
+      // was SELECTABLE, which is false for a rep without permission on the
+      // official number, so the lock turned itself off for exactly the people
+      // it needed to hold.
+      const cloudApiLock = res.replyLine?.numberId ?? null;
       setNumberId((prev) =>
         cloudApiLock ||
         (numberChosenForGuest.current === guestId ? prev : "") ||
@@ -400,8 +451,23 @@ export function WhatsAppPanel({
    * guest is talking to 61, the picker stops offering the others rather than
    * warning about them.
    */
-  const lockedToCloudApi =
-    established?.integration === "cloud_api" && established.selectable ? established : null;
+  // Anchored on the server's answer, not on whether the line happens to be
+  // selectable for this rep. Requiring selectable was the bug: a rep without
+  // permission for the official line had it filtered out of their picker,
+  // which turned the lock OFF and offered them a different number — the lock
+  // protected the people who did not need it and stepped aside for the ones
+  // who did.
+  // `locked` is the server's answer for THIS person: everyone is defaulted
+  // onto the guest's own line, but only a non-admin is held there.
+  const lockedToCloudApi = meta?.replyLine?.locked
+    ? {
+        id: meta.replyLine.numberId ?? "",
+        label: meta.replyLine.label,
+        phoneNumber: meta.replyLine.phoneNumber,
+        selectable: true,
+        integration: "cloud_api" as const,
+      }
+    : null;
   const selected = meta?.numberOptions.find((n) => n.id === numberId) ?? null;
   // Compared on the PHONE, not the row id: this number has been re-paired
   // repeatedly, and each pairing makes a new row for the same phone. To the
@@ -641,6 +707,19 @@ export function WhatsAppPanel({
           ) : (
             <span>No phone number on file for this guest</span>
           )}
+          {/* Checked before anything is typed. Meta accepts a send to a
+              number with no WhatsApp and only reports it afterwards as
+              131026, by which time a rep is waiting on a reply that cannot
+              come. Shown only when the answer is a definite no — an
+              unreachable gateway says nothing rather than warning wrongly. */}
+          {meta?.guestOnWhatsApp === false && (
+            <span
+              className="inline-flex items-center gap-1 rounded bg-destructive/10 px-1.5 py-0.5 text-[11px] font-medium text-destructive"
+              title="WhatsApp has no account on this number, so a message to it will fail. Try a call or email instead."
+            >
+              <AlertTriangle className="h-3 w-3" /> Not on WhatsApp
+            </span>
+          )}
         </div>
         {meta && lockedToCloudApi && (
           <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -767,6 +846,8 @@ export function WhatsAppPanel({
                         </span>
                       )}
                     </div>
+                    {m.status === "failed" && !m.deletedAt && <FailureReason errorDetail={m.errorDetail} />}
+
                     {(m.fromEmail || m.toEmail) && (
                       <div className="mb-1 flex items-center gap-1 text-[10px] text-muted-foreground/80">
                         <span>{m.fromEmail ?? "—"}</span>
@@ -816,7 +897,7 @@ export function WhatsAppPanel({
                             guest read. A rep needs both. */}
                         {m.metaTemplateName && (
                           <span className="mb-1 inline-flex items-center gap-1 rounded bg-black/5 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground dark:bg-white/10">
-                            <LayoutTemplate className="h-3 w-3" />
+                            <NotepadText className="h-3 w-3" />
                             {m.metaTemplateName}
                           </span>
                         )}
@@ -860,39 +941,68 @@ export function WhatsAppPanel({
           {attachNote && (
             <p className="px-0.5 text-[11px] text-muted-foreground">{attachNote}</p>
           )}
-          <div className="flex items-end gap-2">
-            {uploadCategory && (
-              <AttachmentPicker
-                guestId={guestId}
-                openUpward
-                disabled={sending || Boolean(attachment)}
-                title="Attach from Resources, or upload a new file"
-                onSelect={(sel, note) => {
-                  setAttachment(sel);
-                  setAttachNote(note ?? null);
-                }}
-              />
-            )}
-            {uploadCategory && !attachment && (
-              <AudioRecordButton
-                disabled={sending}
-                onRecorded={(file) => {
-                  setAttachment({ kind: "new", file });
-                  setAttachNote(null);
-                }}
-              />
-            )}
-            <div className="flex flex-col gap-2">
-              <PackagePicker
+          {/* Buttons in a fixed 3-wide grid, left-aligned, with the box and
+              Send wrapping onto their own full-width line below them when
+              there is not room for everything on one.
+
+              On a phone the old single row left the compose box about two
+              characters wide — unusable, and the reason the expand button
+              below exists. Three per row keeps the block a predictable size
+              instead of reflowing as the Meta picker comes and goes with the
+              selected line.
+
+              Six is the ceiling, which is two full rows: attach, voice,
+              link, Meta templates, our templates, expand. The package
+              picker used to be here and was dropped when the link picker
+              arrived — a seventh button started a third row holding one
+              item, and package details are a whole block of text that
+              belongs in a template anyway. It is still on the bulk-send
+              composer in Guests, where the row has space for it. */}
+          <div className="flex flex-wrap items-end gap-2">
+            <div className="grid shrink-0 grid-cols-3 gap-2">
+              {uploadCategory && (
+                <AttachmentPicker
+                  guestId={guestId}
+                  openUpward
+                  disabled={sending || Boolean(attachment)}
+                  title="Attach from Resources, or upload a new file"
+                  onSelect={(sel, note) => {
+                    setAttachment(sel);
+                    setAttachNote(note ?? null);
+                  }}
+                />
+              )}
+              {uploadCategory && !attachment && (
+                <AudioRecordButton
+                  disabled={sending}
+                  onRecorded={(file) => {
+                    setAttachment({ kind: "new", file });
+                    setAttachNote(null);
+                  }}
+                />
+              )}
+              {/* Appended, never replacing what is typed: a link is something
+                  you add to a message, unlike a template which IS one. */}
+              <LinkPicker
                 openUpward
                 align="left"
-                onSelect={(text) => setBody((prev) => (prev.trim() ? `${prev}\n\n${text}` : text))}
+                disabled={sending}
+                onSelect={(snippet) => setBody((prev) => (prev.trim() ? `${prev}\n\n${snippet}` : snippet))}
               />
-              {/* On the official line the CRM's own templates are the wrong
-                  thing to offer: Meta refuses free text to a guest who has
-                  been quiet for 24 hours, and only an approved template gets
-                  through. Same button, Meta's templates, sent as templates. */}
-              {selected?.integration === "cloud_api" ? (
+              {/* The official line gets BOTH template pickers, because they
+                  do different jobs and neither replaces the other.
+
+                  Meta's approved templates SEND as templates — the only
+                  thing that reaches a guest who has been quiet for 24
+                  hours. The CRM's own paste text into the box, which is an
+                  ordinary message: fine while the window is open, which is
+                  most of the time a rep is answering someone, and the
+                  wording staff have actually written and agreed.
+
+                  The clipboard is Meta's, the layout icon is ours, on every
+                  surface. Only the tooltip differs by line, because only the
+                  caveat differs. */}
+              {selected?.integration === "cloud_api" && meta?.canUseMetaTemplates !== false && (
                 <MetaTemplatePicker
                   numberId={numberId}
                   guestName={guestName ?? null}
@@ -902,31 +1012,53 @@ export function WhatsAppPanel({
                   onSend={sendTemplate}
                   uploadHeaderImage={uploadHeaderImage}
                 />
-              ) : (
-                <TemplatePicker
-                  channel="whatsapp"
-                  openUpward
-                  align="left"
-                  onSelect={(t) => setBody(personalizeTemplate(t.body, { name: guestName, gender: guestGender }))}
-                />
               )}
+              <TemplatePicker
+                channel="whatsapp"
+                openUpward
+                align="left"
+                {...(selected?.integration === "cloud_api"
+                  ? {
+                      title:
+                        "Insert one of our own templates — sent as an ordinary message, so it only reaches them while their 24-hour window is open",
+                    }
+                  : {})}
+                onSelect={(t) => setBody(personalizeTemplate(t.body, { name: guestName, gender: guestGender }))}
+              />
+              <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                onClick={() => setComposerOpen(true)}
+                title="Write in a bigger box"
+              >
+                <Maximize2 className="h-4 w-4" />
+              </Button>
             </div>
-            <Textarea
-              value={body}
-              onChange={(e) => setBody(e.target.value)}
-              placeholder="Write a WhatsApp message…"
-              className="min-h-[64px] flex-1"
-            />
-            <Button onClick={send} disabled={sending || (!body.trim() && !attachment)} className="shrink-0">
-              {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-              Send
-            </Button>
+            <div className="flex min-w-[12rem] flex-1 items-end gap-2">
+              <Textarea
+                value={body}
+                onChange={(e) => setBody(e.target.value)}
+                placeholder="Write a WhatsApp message…"
+                className="min-h-[64px] flex-1"
+              />
+              <Button onClick={send} disabled={sending || (!body.trim() && !attachment)} className="shrink-0">
+                {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+                Send
+              </Button>
+            </div>
           </div>
         </div>
       ) : (
         <p className="mt-2 rounded-md border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
           {meta && !meta.guestPhone
             ? "Add a phone number to this guest to start a WhatsApp conversation."
+            : meta?.replyLine && !meta.replyLine.canSend
+            // Not a dead end and not a missing button: the conversation is
+            // pinned to the official number, and this person may answer on it
+            // the moment the guest writes in. Said plainly so nobody goes
+            // looking for another line to use instead.
+            ? `This conversation is on ${meta.replyLine.label}, the official WhatsApp number. Only Admin, Manager and Doctor can open a conversation there — you'll be able to reply as soon as the guest messages in.`
             : meta && meta.numberOptions.length === 0
               ? (
                 <span className="inline-flex items-center gap-1">
@@ -987,6 +1119,45 @@ export function WhatsAppPanel({
               it. Reconnecting it keeps the conversation in one place.
             </p>
           )}
+        </div>
+      </Dialog>
+
+      {/* The same `body` as the inline box — typing here IS typing there, and
+          closing keeps whatever is in it. The inline box is a couple of
+          characters wide on a phone once the button grid and Send have taken
+          their share; this is where a reply longer than a sentence gets
+          written. */}
+      <Dialog
+        open={composerOpen}
+        onClose={() => setComposerOpen(false)}
+        title="Write a WhatsApp message"
+        className="md:max-w-2xl"
+      >
+        <div className="flex h-[70dvh] flex-col gap-3 p-4">
+          <Textarea
+            autoFocus
+            value={body}
+            onChange={(e) => setBody(e.target.value)}
+            placeholder="Write a WhatsApp message…"
+            className="min-h-0 flex-1"
+          />
+          {/* Opposite ends: at phone width a mis-tap between these sends a
+              message to a guest rather than closing a box. */}
+          <div className="flex shrink-0 items-center justify-between gap-2">
+            <Button variant="outline" onClick={() => setComposerOpen(false)}>
+              Done
+            </Button>
+            <Button
+              onClick={() => {
+                setComposerOpen(false);
+                send();
+              }}
+              disabled={sending || (!body.trim() && !attachment)}
+            >
+              {sending ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+              Send
+            </Button>
+          </div>
         </div>
       </Dialog>
     </div>

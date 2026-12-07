@@ -124,3 +124,58 @@ function renderedBody(template: WhatsAppTemplate, names: string[], params: strin
   const body = template.components.find((c) => c.type === "BODY")?.text ?? "";
   return fillTemplateBody(body, names, params).trim() || `(template: ${template.name})`;
 }
+
+/**
+ * Vetting a template an admin has chosen for an AUTOMATIC rule (an
+ * auto-reply), rather than for one send.
+ *
+ * Checked when the rule is saved, not when it fires: a rule that names a
+ * template Meta has since rejected, or whose placeholder count is wrong,
+ * fails silently in a webhook at 2am and nobody finds out until a guest
+ * complains about being ignored. Returns the template's body text so the
+ * rule can store what it says and the settings table can show it.
+ */
+export async function checkTemplateForRule(
+  number: { metaPhoneNumberId: string | null; metaAccessToken: string | null; wabaId: string | null; integration: string },
+  input: { name: string; language: string; params: string[]; hasHeaderImage?: boolean },
+): Promise<{ body: string; needsHeaderImage: boolean }> {
+  if (number.integration !== "cloud_api" || !number.wabaId || !number.metaAccessToken) {
+    throw new ApiError(
+      "BAD_REQUEST",
+      "Only a number connected through the official Cloud API can reply with a template.",
+      400,
+    );
+  }
+
+  const templates = await listMessageTemplates(number.wabaId, number.metaAccessToken);
+  const template = templates.find((t) => t.name === input.name && t.language === input.language);
+  if (!template) throw new ApiError("NOT_FOUND", "That template doesn't exist on this number.", 404);
+  if (template.status !== "APPROVED") {
+    throw new ApiError("BAD_REQUEST", `That template is ${template.status.toLowerCase()}, so Meta will not send it.`, 400);
+  }
+  // A header-image template is rejected by Meta without its picture, and an
+  // automatic rule has nobody to ask at send time — so the picture is chosen
+  // with the rule, and this is where a rule missing one is caught.
+  const needsImage = templateNeedsHeaderImage(template);
+  if (needsImage && !input.hasHeaderImage) {
+    throw new ApiError(
+      "VALIDATION_ERROR",
+      "This template carries a header image — pick the picture to send with it.",
+      400,
+    );
+  }
+
+  const { names } = templateBodyParams(template);
+  const problem = checkTemplateValues(names, input.params);
+  if (problem) {
+    throw new ApiError(
+      "VALIDATION_ERROR",
+      problem.kind === "tooMany"
+        ? "That template takes fewer values than were given."
+        : `Fill in every placeholder — {{${problem.name}}} is empty.`,
+      400,
+    );
+  }
+
+  return { body: template.components.find((c) => c.type === "BODY")?.text ?? "", needsHeaderImage: needsImage };
+}

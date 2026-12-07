@@ -18,6 +18,7 @@ describe("parseWebsiteFormEmail — contact/accommodation/therapies shape", () =
     const lead = parseWebsiteFormEmail(CONTACT_BODY);
     expect(lead).toEqual({
       fullName: "Sejal Parmar",
+      gender: "female",
       email: "info@stwi.in",
       phone: "+917574841963",
       age: 30,
@@ -28,6 +29,7 @@ describe("parseWebsiteFormEmail — contact/accommodation/therapies shape", () =
       package: null,
       lookingFor: null,
       wellnessFocus: null,
+      privacyConsent: null,
       message: "test from STWI",
       pageUrl: null,
     });
@@ -35,6 +37,23 @@ describe("parseWebsiteFormEmail — contact/accommodation/therapies shape", () =
 
   it("strips the Mr/Ms salutation embedded in the name value", () => {
     expect(parseWebsiteFormEmail(CONTACT_BODY)?.fullName).toBe("Sejal Parmar");
+  });
+
+  it("keeps what the salutation says about gender", () => {
+    const read = (name: string) => {
+      const lead = parseWebsiteFormEmail(`Name : ${name} Email : a@example.com`)!;
+      return [lead.fullName, lead.gender ?? null];
+    };
+    expect(read("Mr Sejal Parmar")).toEqual(["Sejal Parmar", "male"]);
+    expect(read("Ms Sejal Parmar")).toEqual(["Sejal Parmar", "female"]);
+    expect(read("Mrs.Sejal Parmar")).toEqual(["Sejal Parmar", "female"]);
+    expect(read("miss Sejal")).toEqual(["Sejal", "female"]);
+    expect(read("Dr. Sejal Parmar")).toEqual(["Sejal Parmar", null]);
+    expect(read("Sejal Parmar")).toEqual(["Sejal Parmar", null]);
+    // Names that only begin with those letters, and a title on its own.
+    expect(read("Mrinal Sen")).toEqual(["Mrinal Sen", null]);
+    expect(read("Msimang Dube")).toEqual(["Msimang Dube", null]);
+    expect(read("Mr")).toEqual(["Mr", null]);
   });
 });
 

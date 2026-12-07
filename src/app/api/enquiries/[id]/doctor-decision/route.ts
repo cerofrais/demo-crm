@@ -36,6 +36,9 @@ export async function PATCH(
         doctorDecisionAt: new Date(),
         doctorDecisionBySub: ctx.sub,
         doctorDecisionNote: note ?? null,
+        // Asking for a consultation starts a new one. Accept and Reject keep
+        // the record of a call already held.
+        ...(decision === "needs_phone_consult" ? { consultationDoneAt: null, consultationDoneBySub: null } : {}),
       },
       include: { guest: true },
     });

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { cleanMessageBody, isLongMessage } from "./message-display";
+import {
+  cleanMessageBody,
+  isImageTooLargeToShow,
+  isLongMessage,
+  MAX_INLINE_IMAGE_BYTES,
+  megabytes,
+} from "./message-display";
 
 // The exact pixel found in this deployment's inbox.
 const BREVO_PIXEL =
@@ -132,5 +138,27 @@ describe("isLongMessage", () => {
   it("flags a body past the toggle threshold", () => {
     expect(isLongMessage("x".repeat(701))).toBe(true);
     expect(isLongMessage("x".repeat(699))).toBe(false);
+  });
+});
+
+describe("isImageTooLargeToShow", () => {
+  it("keeps ordinary photos in the thread", () => {
+    expect(isImageTooLargeToShow("image/jpeg", 250_000)).toBe(false);
+    expect(isImageTooLargeToShow("image/jpeg", MAX_INLINE_IMAGE_BYTES)).toBe(false);
+  });
+
+  it("offers an oversized photo as a download", () => {
+    expect(isImageTooLargeToShow("image/jpeg", MAX_INLINE_IMAGE_BYTES + 1)).toBe(true);
+    expect(megabytes(34_884_000)).toBe("33.3 MB");
+  });
+
+  it("says nothing about files that are not drawn as images", () => {
+    expect(isImageTooLargeToShow("application/pdf", 40_000_000)).toBe(false);
+    expect(isImageTooLargeToShow("video/mp4", 180_000_000)).toBe(false);
+  });
+
+  it("shows an image whose size is unknown", () => {
+    expect(isImageTooLargeToShow("image/jpeg", undefined)).toBe(false);
+    expect(isImageTooLargeToShow("image/jpeg", null)).toBe(false);
   });
 });

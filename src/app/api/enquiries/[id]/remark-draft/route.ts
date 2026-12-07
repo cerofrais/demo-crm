@@ -22,6 +22,7 @@ import { draftRemark, ImageTooLarge, NothingToDraftFrom, MAX_IMAGES } from "@/li
 import { isVoiceNoteMime } from "@/lib/voice-note";
 import type { ChatImage } from "@/lib/ai/provider";
 import { NextResponse } from "next/server";
+import { canWorkStageNow } from "@/lib/stage-visibility";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -44,7 +45,12 @@ export async function POST(req: NextRequest, { params }: { params: { id: string 
       select: { id: true, stage: true, guest: { select: { fullName: true } } },
     });
     if (!enquiry) throw new ApiError("NOT_FOUND", "Lead not found", 404);
-    if (!(canMutateLeads(ctx.roles) && canWorkLeadStage(ctx.roles, enquiry.stage))) {
+    const mayWork = await canWorkStageNow(
+      ctx.roles,
+      enquiry.stage,
+      canMutateLeads(ctx.roles) && canWorkLeadStage(ctx.roles, enquiry.stage),
+    );
+    if (!mayWork) {
       throw new ApiError("FORBIDDEN", "Cannot add remarks to this lead", 403);
     }
 

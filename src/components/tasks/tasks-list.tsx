@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Loader2, Check, X, Phone, AlarmClock, CalendarClock, CheckCircle2, ChevronDown, UserPlus, Search, MessageSquare, Trash2 } from "lucide-react";
+import { Loader2, Check, X, Phone, CalendarPlus, AlarmClock, CalendarClock, CheckCircle2, ChevronDown, UserPlus, Search, MessageSquare, Trash2 } from "lucide-react";
 import { Card, Badge, Select, Input } from "@/components/ui";
 import { api } from "@/lib/client";
 import { cn, formatIST } from "@/lib/utils";
@@ -11,18 +11,7 @@ import { TagFilterBar } from "@/components/leads/tag-filter-bar";
 import type { TagMatch } from "@/lib/tag-match";
 import { formatTag, sortTags } from "@/lib/lead-tags";
 import type { EnquiryStage } from "@prisma/client";
-
-/** Mirrors the leads board's own source filter, minus its "" placeholder. */
-const SOURCE_OPTIONS = [
-  ["website_form", "Website"],
-  ["whatsapp", "WhatsApp"],
-  ["instagram", "Instagram"],
-  ["facebook", "Facebook"],
-  ["referral", "Referral"],
-  ["walk_in", "Walk-in"],
-  ["phone", "Phone"],
-  ["google_sheets", "Google Sheets"],
-] as const;
+import { SourceOptions } from "@/components/leads/source-options";
 
 interface AssignableUser {
   id: string;
@@ -41,6 +30,8 @@ interface TaskDTO {
   enquiryId: string;
   guestName: string;
   guestPhone: string;
+  /** When the lead was created. */
+  leadCreatedAt: string;
   stage: EnquiryStage;
   /** The lead's tags (merged system + custom), for the chips and the filter. */
   tags: string[];
@@ -51,17 +42,12 @@ interface TaskDTO {
   createdByName: string | null;
   /** Most recent remark on the lead — context for the call, trimmed server-side. */
   lastRemark: { body: string; authorName: string | null; createdAt: string } | null;
+  /** Decided server-side by the same rule the DELETE route applies: an Admin
+   *  on any task, anyone else on an open task they created. */
+  canDelete: boolean;
 }
 
-export function TasksList({
-  canSeeAll,
-  canRemoveDoctorTasks = false,
-}: {
-  canSeeAll: boolean;
-  /** Admin (leads.delete). Doctor reviews are normally resolved by the
-   *  doctor's decision on the lead; this only clears one raised in error. */
-  canRemoveDoctorTasks?: boolean;
-}) {
+export function TasksList({ canSeeAll }: { canSeeAll: boolean }) {
   const [tasks, setTasks] = useState<TaskDTO[]>([]);
   const [completed, setCompleted] = useState<TaskDTO[]>([]);
   const [scope, setScope] = useState<"me" | "all">("me");
@@ -176,24 +162,24 @@ export function TasksList({
     await api.patch(`/api/tasks/${id}`, { status: "done" }).catch(load);
   }
 
-  async function removeDoctorTask(id: string) {
-    const task = tasks.find((t) => t.id === id);
-    if (
-      !window.confirm(
-        `Delete "${task?.title ?? "this doctor review"}"?\n\n` +
-          "This cannot be undone. The lead keeps its consultation stage and " +
-          "its history — only this task goes. Use it for a review raised in " +
-          "error, not to skip one.",
-      )
-    ) {
-      return;
-    }
-    setTasks((prev) => prev.filter((t) => t.id !== id));
-    // A real delete, not a cancel — a cancelled review sits in the completed
+  async function remove(task: TaskDTO) {
+    // A doctor review is the one kind where deleting it could look like a way
+    // to get past it, so it says so. Admin-only in practice — a rep never has
+    // canDelete on one, however they came to trip the trigger.
+    const caveat =
+      task.kind === "doctor_review"
+        ? "The lead keeps its consultation stage and its history — only this " +
+          "task goes. Use it for a review raised in error, not to skip one."
+        : "The lead keeps its stage, its owner and its history — only this task goes.";
+    if (!window.confirm(`Delete "${task.title}"?\n\nThis cannot be undone. ${caveat}`)) return;
+    setTasks((prev) => prev.filter((t) => t.id !== task.id));
+    // Closed tasks live in the other list, and an Admin can delete those too.
+    setCompleted((prev) => prev.filter((t) => t.id !== task.id));
+    // A real delete, not a cancel — a cancelled task sits in the completed
     // list looking like a decision somebody made. The API still writes a
     // task_deleted entry to the lead's timeline, so the removal is on record
     // even though the task itself is gone.
-    await api.delete(`/api/tasks/${id}`).catch(load);
+    await api.delete(`/api/tasks/${task.id}`).catch(load);
   }
 
   async function decide(id: string, approved: boolean) {
@@ -278,9 +264,7 @@ export function TasksList({
         </Select>
         <Select value={source} onChange={(e) => setSource(e.target.value)} className="w-40">
           <option value="">All sources</option>
-          {SOURCE_OPTIONS.map(([value, label]) => (
-            <option key={value} value={value}>{label}</option>
-          ))}
+          <SourceOptions />
         </Select>
         {leadId && (
           <button
@@ -353,7 +337,7 @@ export function TasksList({
               onToggle={() => toggleSection("Overdue")}
               onComplete={complete}
               onDecide={decide}
-              onRemoveDoctorTask={canRemoveDoctorTasks ? removeDoctorTask : undefined}
+              onDelete={remove}
               focusId={focusId}
             />
           )}
@@ -367,7 +351,7 @@ export function TasksList({
               onToggle={() => toggleSection("Upcoming")}
               onComplete={complete}
               onDecide={decide}
-              onRemoveDoctorTask={canRemoveDoctorTasks ? removeDoctorTask : undefined}
+              onDelete={remove}
               focusId={focusId}
             />
           )}
@@ -381,6 +365,7 @@ export function TasksList({
               onToggle={() => toggleSection("Completed")}
               onComplete={() => {}}
               onDecide={() => {}}
+              onDelete={remove}
               focusId={focusId}
               dimmed
             />
@@ -400,7 +385,7 @@ function Section({
   onToggle,
   onComplete,
   onDecide,
-  onRemoveDoctorTask,
+  onDelete,
   focusId = null,
   dimmed = false,
 }: {
@@ -412,8 +397,8 @@ function Section({
   onToggle: () => void;
   onComplete: (id: string) => void;
   onDecide: (id: string, approved: boolean) => void;
-  /** Admins only — undefined for everyone else, which hides the control. */
-  onRemoveDoctorTask?: (id: string) => void;
+  /** Shown per task, on the ones this user may erase — see TaskDTO.canDelete. */
+  onDelete: (task: TaskDTO) => void;
   /** Task deep-linked from a lead's activity timeline — ringed and scrolled to. */
   focusId?: string | null;
   dimmed?: boolean;
@@ -534,20 +519,6 @@ function Section({
                     >
                       Awaiting doctor
                     </div>
-                    {/* Admin escape hatch for a review raised in error — a
-                        duplicate, or a lead that has since gone elsewhere.
-                        Absent for everyone else, since the normal way to
-                        clear one of these is the doctor's own decision. */}
-                    {onRemoveDoctorTask && (
-                      <button
-                        onClick={(e) => { e.stopPropagation(); onRemoveDoctorTask(t.id); }}
-                        title="Delete this doctor review (admin only) — permanent; the lead is untouched"
-                        aria-label="Delete this doctor review"
-                        className="flex h-7 w-7 items-center justify-center rounded-md border border-border text-muted-foreground transition-colors hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
                   </div>
                 )
               ) : (
@@ -578,6 +549,11 @@ function Section({
                   <span className="inline-flex items-center gap-1">
                     <Phone className="h-3 w-3" />
                     {t.guestName} · {t.guestPhone}
+                  </span>
+                  <span className="inline-flex items-center gap-1" title="When this lead was created">
+                    <CalendarPlus className="h-3 w-3" />
+                    Lead created{" "}
+                    {formatIST(t.leadCreatedAt, { day: "numeric", month: "short", year: "numeric" })}
                   </span>
                   <Badge className="bg-secondary text-secondary-foreground">
                     {stageLabel(t.stage)}
@@ -640,6 +616,20 @@ function Section({
                     minute: "2-digit",
                   })}
                 </div>
+              )}
+              {/* Erase, not cancel — for a task that was never real work: a
+                  follow-up typed onto the wrong lead, a duplicate review.
+                  The server decides which tasks show this (TaskDTO.canDelete):
+                  every task for an Admin, your own open ones otherwise. */}
+              {t.canDelete && (
+                <button
+                  onClick={(e) => { e.stopPropagation(); onDelete(t); }}
+                  title="Delete this task — permanent; the lead is untouched"
+                  aria-label={`Delete task: ${t.title}`}
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border text-muted-foreground transition-colors hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
               )}
             </Card>
           ))}

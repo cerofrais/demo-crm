@@ -8,6 +8,7 @@ import { prisma } from "@/lib/prisma";
 import { chatJSON } from "./provider";
 import { logAiDecision } from "./audit";
 import { DATA_FENCE_RULES, fence, llmString, parseLlm } from "./safety";
+import { currencySymbol } from "../currency";
 
 export interface AssistNextAction {
   title: string;
@@ -80,7 +81,7 @@ export async function getAssist(
   const g = enquiry.guest;
   const lines: string[] = [
     `LEAD: ${g.fullName} (${g.city ?? "city unknown"}, ${g.gender ?? "-"}) — ${g.isReturning ? "RETURNING guest" : "new lead"}`,
-    `Stage: ${enquiry.stage} · Source: ${enquiry.source} · Quoted: ${enquiry.quotedPriceINR ? `₹${enquiry.quotedPriceINR}` : "not quoted"}`,
+    `Stage: ${enquiry.stage} · Source: ${enquiry.source} · Quoted: ${enquiry.quotedPriceINR ? `${currencySymbol(enquiry.currency)}${enquiry.quotedPriceINR}` : "not quoted"}`,
     `Package of interest: ${enquiry.package ? `${enquiry.package.name} (${enquiry.package.durationDays}d, ₹${enquiry.package.basePriceINR})` : "none"}`,
     `Tags: ${enquiry.tags.join(", ") || "none"}`,
     `Rep handling this lead: ${repName}`,

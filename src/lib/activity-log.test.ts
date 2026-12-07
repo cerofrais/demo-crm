@@ -1,5 +1,17 @@
-import { describe, expect, it } from "vitest";
-import { ACTION_TYPE_OPTIONS, formatActionLabel, parseActionTypeFilter } from "./activity-log";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { ACTION_TYPE_OPTIONS, formatActionLabel, listActivity, parseActionTypeFilter } from "./activity-log";
+
+const db = vi.hoisted(() => ({
+  activity: { findMany: vi.fn() },
+  guest: { findMany: vi.fn() },
+  staffProfile: { findMany: vi.fn(async () => []) },
+}));
+vi.mock("./prisma", () => ({ prisma: db }));
+vi.mock("./activity-media", () => ({ mediaForActivities: vi.fn(async () => new Map()) }));
+vi.mock("./whatsapp-lines", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./whatsapp-lines")>()),
+  getLineIndex: vi.fn(async () => ({ numberByInstance: new Map() })),
+}));
 
 describe("formatActionLabel", () => {
   it("names the channel on message actions", () => {
@@ -102,5 +114,50 @@ describe("task_deleted", () => {
     // The Activity row outlives the Task it describes — it is the only record
     // that a doctor review was removed.
     expect(formatActionLabel("task_deleted")).toBe("Task deleted");
+  });
+});
+
+describe("listActivity guest names", () => {
+  const row = (id: string, actionType: string, guestId: string, enquiry: unknown = null) => ({
+    id,
+    actionType,
+    guestId,
+    enquiry,
+    enquiryId: null,
+    createdAt: new Date("2026-12-01T05:00:00Z"),
+    actorSub: "admin-1",
+    actorName: "Admin",
+    actorRole: "ADMIN",
+    metadata: {},
+  });
+  const namesFor = async (rows: ReturnType<typeof row>[]) => {
+    db.activity.findMany.mockResolvedValue(rows);
+    return (await listActivity({})).items.map((i) => i.guestName);
+  };
+
+  beforeEach(() => {
+    db.guest.findMany.mockReset();
+    db.guest.findMany.mockResolvedValue([{ id: "guest-1", fullName: "Asha Sample" }]);
+  });
+
+  it("names the guest on both kinds of lead deletion record, which have no lead", async () => {
+    expect(
+      await namesFor([row("a", "lead_hard_deleted", "guest-1"), row("b", "lead_purged", "guest-1")]),
+    ).toEqual(["Asha Sample", "Asha Sample"]);
+    expect(db.guest.findMany).toHaveBeenCalledTimes(1);
+    expect(db.guest.findMany.mock.calls[0]![0].where).toEqual({ id: { in: ["guest-1"] } });
+  });
+
+  it("leaves other rows without a lead as they were, even for the same guest", async () => {
+    expect(
+      await namesFor([row("a", "lead_hard_deleted", "guest-1"), row("b", "doc_download", "guest-1")]),
+    ).toEqual(["Asha Sample", null]);
+  });
+
+  it("stays blank when the guest is gone, and asks nothing for a page with no records", async () => {
+    expect(await namesFor([row("a", "lead_purged", "guest-gone")])).toEqual([null]);
+    db.guest.findMany.mockClear();
+    await namesFor([row("b", "stage_change", "guest-1", { guest: { fullName: "Ravi Sample" } })]);
+    expect(db.guest.findMany).not.toHaveBeenCalled();
   });
 });

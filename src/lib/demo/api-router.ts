@@ -14,6 +14,7 @@ import { DEMO_MAILBOXES, DEMO_USERS } from "./seed";
 import { readClientSessionCookie } from "./session";
 import { demoLastActiveAt, registerExtRoutes } from "./ext-routes";
 import { registerOctRoutes } from "./ext-oct";
+import { registerDecRoutes } from "./ext-dec";
 import { ensureExt } from "./ext-seed";
 import { PERMISSION_CATALOG, PERMISSION_GROUP_ORDER } from "../permissions-catalog";
 import { ALL_ROLES, permissionsFor, type AppRole } from "../rbac";
@@ -2373,6 +2374,9 @@ registerExtRoutes({ on, ok, currentUser });
 
 // Features merged from main in October 2026 (ext-oct.ts).
 registerOctRoutes({ on, ok, currentUser });
+
+// Features merged from main in December 2026 (ext-dec.ts).
+registerDecRoutes({ on, ok, currentUser });
 
 /**
  * Most-specific-first: a route is tried ahead of any route with more path

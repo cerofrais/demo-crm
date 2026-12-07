@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Shuffle, Loader2, Plus, X, MessageCircle, Mail, Phone, FileSpreadsheet, Globe, Instagram, Facebook, ClipboardCheck, Users as UsersIcon, Megaphone, Smartphone, CalendarOff, Trash2, Tag as TagIcon } from "lucide-react";
+import { Shuffle, Loader2, Plus, X, MessageCircle, Mail, Phone, Globe, Instagram, Facebook, ClipboardCheck, Users as UsersIcon, Megaphone, Smartphone, CalendarOff, Trash2, Tag as TagIcon } from "lucide-react";
 import { Card, Badge, Button, Select, Input, ScrollableTabs } from "@/components/ui";
 import { api } from "@/lib/client";
 import { cn } from "@/lib/utils";
@@ -11,7 +11,6 @@ type Category =
   | "whatsapp"
   | "email"
   | "call"
-  | "google_sheets"
   | "website_form"
   | "instagram"
   | "facebook"
@@ -103,11 +102,6 @@ const CATEGORY_META: Record<Category, { label: string; icon: typeof MessageCircl
     label: "Incoming Calls",
     icon: Phone,
     blurb: "Who gets rung for a call from an unrecognized number — whoever answered becomes that lead's owner.",
-  },
-  google_sheets: {
-    label: "Google Sheets",
-    icon: FileSpreadsheet,
-    blurb: "A lead ingested from the n8n Google Sheets workflow (source=google_sheets).",
   },
   website_form: {
     label: "Website Form",
@@ -462,6 +456,95 @@ function CategorySection({
 const DAY_LABELS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 /**
+ * One weekday's shift hours. The two times are held locally until both are
+ * filled, so typing the start before the end (the natural order) no longer
+ * gets lost — it saves when both are set, on blur or with the Save button.
+ */
+function ShiftDayRow({
+  label,
+  isOff,
+  saved,
+  onSave,
+}: {
+  label: string;
+  isOff: boolean;
+  saved: { start: string; end: string } | null;
+  onSave: (start: string | null, end: string | null) => Promise<boolean>;
+}) {
+  const [start, setStart] = useState(saved?.start ?? "");
+  const [end, setEnd] = useState(saved?.end ?? "");
+  const [state, setState] = useState<"idle" | "saving" | "saved">("idle");
+
+  // Follow the server when it changes (reload, or another admin edited it).
+  useEffect(() => {
+    setStart(saved?.start ?? "");
+    setEnd(saved?.end ?? "");
+  }, [saved?.start, saved?.end]);
+
+  const dirty = start !== (saved?.start ?? "") || end !== (saved?.end ?? "");
+  const complete = (start && end) || (!start && !end);
+
+  async function commit(nextStart: string, nextEnd: string) {
+    if (!((nextStart && nextEnd) || (!nextStart && !nextEnd))) return;
+    if (nextStart === (saved?.start ?? "") && nextEnd === (saved?.end ?? "")) return;
+    setState("saving");
+    const ok = await onSave(nextStart || null, nextEnd || null);
+    setState(ok ? "saved" : "idle");
+    if (ok) setTimeout(() => setState("idle"), 2000);
+  }
+
+  return (
+    <div className="flex items-center gap-2">
+      <span className="w-9 text-xs text-muted-foreground">{label}</span>
+      {isOff ? (
+        <span className="text-xs text-muted-foreground">Day off</span>
+      ) : (
+        <>
+          <Input
+            type="time"
+            value={start}
+            onChange={(e) => setStart(e.target.value)}
+            onBlur={(e) => commit(e.target.value, end)}
+            className="h-7 w-28 text-xs"
+          />
+          <span className="text-xs text-muted-foreground">to</span>
+          <Input
+            type="time"
+            value={end}
+            onChange={(e) => setEnd(e.target.value)}
+            onBlur={(e) => commit(start, e.target.value)}
+            className="h-7 w-28 text-xs"
+          />
+          {dirty ? (
+            <Button
+              size="sm"
+              className="h-7 px-2 text-[11px]"
+              disabled={!complete || state === "saving"}
+              onClick={() => commit(start, end)}
+            >
+              {state === "saving" && <Loader2 className="h-3 w-3 animate-spin" />}
+              Save
+            </Button>
+          ) : state === "saved" ? (
+            <span className="text-[11px] text-emerald-700">Saved</span>
+          ) : saved ? (
+            <button
+              onClick={() => { setStart(""); setEnd(""); commit("", ""); }}
+              className="text-[11px] text-muted-foreground hover:text-destructive"
+            >
+              clear
+            </button>
+          ) : (
+            <span className="text-[11px] text-muted-foreground">all day</span>
+          )}
+          {dirty && !complete && <span className="text-[11px] text-amber-700">set both times</span>}
+        </>
+      )}
+    </div>
+  );
+}
+
+/**
  * Days off — a weekly rota plus dated leave.
  *
  * Somebody off today is skipped by every assignment path AND by inbound call
@@ -515,13 +598,16 @@ function AvailabilitySection({ canManage }: { canManage: boolean }) {
     }
   }
 
-  async function setShift(sub: string, weekday: number, start: string | null, end: string | null) {
+  async function setShift(sub: string, weekday: number, start: string | null, end: string | null): Promise<boolean> {
     setBusySub(sub);
+    setError(null);
     try {
       await api.patch("/api/admin/staff-availability", { sub, weekday, start, end });
       await load();
+      return true;
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save hours");
+      return false;
     } finally {
       setBusySub(null);
     }
@@ -629,52 +715,15 @@ function AvailabilitySection({ canManage }: { canManage: boolean }) {
                     Hours are IST. A shift that ends before it starts runs overnight — 22:00 to
                     06:00 is a night shift. Leave a day blank and they work it in full.
                   </p>
-                  {DAY_LABELS.map((label, day) => {
-                    const shift = row.shifts.find((sh) => sh.weekday === day);
-                    const isOff = row.weeklyOffDays.includes(day);
-                    return (
-                      <div key={day} className="flex items-center gap-2">
-                        <span className="w-9 text-xs text-muted-foreground">{label}</span>
-                        {isOff ? (
-                          <span className="text-xs text-muted-foreground">Day off</span>
-                        ) : (
-                          <>
-                            <Input
-                              type="time"
-                              defaultValue={shift?.start ?? ""}
-                              onBlur={(e) => {
-                                const end = row.shifts.find((sh) => sh.weekday === day)?.end ?? "";
-                                if (e.target.value && end) setShift(row.sub, day, e.target.value, end);
-                                if (!e.target.value && shift) setShift(row.sub, day, null, null);
-                              }}
-                              className="h-7 w-28 text-xs"
-                            />
-                            <span className="text-xs text-muted-foreground">to</span>
-                            <Input
-                              type="time"
-                              defaultValue={shift?.end ?? ""}
-                              onBlur={(e) => {
-                                const start = row.shifts.find((sh) => sh.weekday === day)?.start ?? "";
-                                if (start && e.target.value) setShift(row.sub, day, start, e.target.value);
-                                if (!e.target.value && shift) setShift(row.sub, day, null, null);
-                              }}
-                              className="h-7 w-28 text-xs"
-                            />
-                            {shift ? (
-                              <button
-                                onClick={() => setShift(row.sub, day, null, null)}
-                                className="text-[11px] text-muted-foreground hover:text-destructive"
-                              >
-                                clear
-                              </button>
-                            ) : (
-                              <span className="text-[11px] text-muted-foreground">all day</span>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    );
-                  })}
+                  {DAY_LABELS.map((label, day) => (
+                    <ShiftDayRow
+                      key={day}
+                      label={label}
+                      isOff={row.weeklyOffDays.includes(day)}
+                      saved={row.shifts.find((sh) => sh.weekday === day) ?? null}
+                      onSave={(start, end) => setShift(row.sub, day, start, end)}
+                    />
+                  ))}
                 </div>
               )}
 
@@ -978,7 +1027,7 @@ function WhatsAppNumberRuleCard({
  * Per-campaign rules — checked before the channel defaults above (see
  * resolveAutoAssignee in lib/enquiry-service.ts), so a campaign like
  * "Seasonal Detox Hyderabad" can be steered to specific staff regardless of
- * which channel (WhatsApp/email/Google Sheets) it arrived through.
+ * which channel (WhatsApp/email/website form) it arrived through.
  *
  * Unlike the four fixed channels, campaigns are an open-ended, admin-typed
  * list — this section manages its own add/remove flow instead of a static

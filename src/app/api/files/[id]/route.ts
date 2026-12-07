@@ -31,8 +31,10 @@ export async function GET(
   // (Reception AND read-only Staff) — they may only download docs on their own
   // guests/enquiries. Broad access stays for leads.manage (Admin/Manager) and
   // health.view (Doctor). Shared library files (no guest + no enquiry) remain
-  // accessible to everyone.
-  if (!canReadAllGuestData(ctx.roles)) {
+  // accessible to everyone. A scan attached to a clinical form is part of that
+  // form, so whoever may read clinical forms may open it.
+  const isClinicalScan = doc.clinicalFormId !== null && can(ctx.roles, "clinical.view");
+  if (!isClinicalScan && !canReadAllGuestData(ctx.roles)) {
     const isGeneral = doc.guestId === null && doc.enquiryId === null;
     const owned =
       isGeneral ||

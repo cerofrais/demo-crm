@@ -7,6 +7,8 @@ import { reviveGuestIfDeleted } from "./guest-revive";
 import { sendText, sendMedia, sendAudio, type WhatsAppMediaType } from "./whatsapp-admin";
 import { cloudApiCredsOf, sendCloudApiText, sendCloudApiMedia } from "./whatsapp-cloud-api";
 import { tagBroadcastFailure, clearBroadcastFailureTag } from "./broadcast-failed-tag";
+import { failedBecauseNotOnWhatsApp } from "./whatsapp-error";
+import { rememberWhatsAppPresence } from "./whatsapp-presence";
 
 /** WhatsApp JID ("919876543210@s.whatsapp.net") -> our E.164 phone format. */
 export function fromWhatsAppJid(jid: string): string {
@@ -297,11 +299,32 @@ export function describeInboundMedia(info: InboundMediaInfo): string {
  * auto-creating a lead from an inbound sender.
  */
 export async function isInternalPhone(phone: string): Promise<boolean> {
+  return (await internalPhoneKind(phone)) !== null;
+}
+
+/**
+ * WHY a number counts as internal, which decides how far the traffic is
+ * ignored.
+ *
+ * "our_number" — one of our own connected business lines. Nothing good comes
+ * of storing a line talking to a line, and an auto-reply between two of them
+ * would loop, so this is dropped outright.
+ *
+ * "staff" — a staff member's personal phone. The reason for ignoring it is
+ * that it must never be ONBOARDED as a lead; it was never that their
+ * messages are worthless. When a guest record already exists for that
+ * number, dropping the inbound leaves a half-written thread: our side of the
+ * conversation visible, theirs missing, with nothing on screen to say why.
+ * The caller stores those and skips only the lead creation.
+ */
+export async function internalPhoneKind(phone: string): Promise<"our_number" | "staff" | null> {
   const [staff, number] = await Promise.all([
     prisma.staffProfile.findFirst({ where: { phone }, select: { keycloakId: true } }),
     prisma.whatsAppNumber.findFirst({ where: { phoneNumber: phone }, select: { id: true } }),
   ]);
-  return Boolean(staff || number);
+  // Checked first: a staff phone that is ALSO a connected line is a line.
+  if (number) return "our_number";
+  return staff ? "staff" : null;
 }
 
 /**
@@ -467,6 +490,16 @@ export async function applyWhatsAppStatusUpdate(
     await tagBroadcastFailure(message.guestId);
   } else if (next === "delivered" || next === "read") {
     await clearBroadcastFailureTag(message.guestId, message.createdAt);
+  }
+
+  // What the send itself just proved, which beats any lookup — a delivered
+  // message means the number is on WhatsApp, and a 131026 means it is not.
+  // Recorded here so the thread can say so straight away instead of waiting
+  // on an Evolution round trip that would only confirm it.
+  const them = message.direction === "outbound" ? message.toEmail : message.fromEmail;
+  if (next === "delivered" || next === "read") rememberWhatsAppPresence(them, true);
+  else if (next === "failed" && failedBecauseNotOnWhatsApp(errorDetail ?? message.errorDetail)) {
+    rememberWhatsAppPresence(them, false);
   }
 
   logger.info({ externalId, status: next }, "whatsapp: message delivery status updated");

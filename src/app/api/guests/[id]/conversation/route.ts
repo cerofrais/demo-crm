@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { handle, ok, requireSession, ApiError } from "@/lib/api";
-import { can, canReadAllGuestData } from "@/lib/rbac";
+import { can, canMutateLeads, canReadAllGuestData } from "@/lib/rbac";
 import { prisma } from "@/lib/prisma";
 import { toMessageDTO } from "@/lib/messages";
 import {
@@ -56,10 +56,13 @@ export async function GET(
     const sp = req.nextUrl.searchParams;
     const requested = sp.get("mailbox") as MailboxId | "all" | null;
 
+    // Defaults to EVERY visible mailbox. It used to default to the first
+    // one, so an email filed under the other simply was not in the thread —
+    // the reader saw an empty Email tab and no reason for it. A specific
+    // mailbox is still honoured when asked for.
     let scope: MailboxId[];
-    if (requested === "all") scope = visible;
-    else if (requested && visible.includes(requested)) scope = [requested];
-    else scope = [visible[0]].filter(Boolean) as MailboxId[];
+    if (requested && requested !== "all" && visible.includes(requested)) scope = [requested];
+    else scope = visible;
 
     const cursor = sp.get("cursor");
     const rows = await prisma.message.findMany({
@@ -74,7 +77,19 @@ export async function GET(
     });
 
     const hasMore = rows.length > PAGE;
-    const items = rows.slice(0, PAGE).map((m) => toMessageDTO(m));
+    // One query for every attachment on the page rather than one per
+    // message: an email can carry several, and the thread lists ten at a
+    // time.
+    const page = rows.slice(0, PAGE);
+    const attachmentIds = [...new Set(page.flatMap((m) => m.attachmentDocumentIds))];
+    const docs = attachmentIds.length
+      ? await prisma.document.findMany({
+          where: { id: { in: attachmentIds } },
+          select: { id: true, filename: true, mimeType: true },
+        })
+      : [];
+    const docsById = new Map(docs.map((d) => [d.id, d]));
+    const items = page.map((m) => toMessageDTO(m, null, null, null, docsById));
     const nextCursor = hasMore ? rows[PAGE - 1].createdAt.toISOString() : null;
 
     const myMailbox = mailboxForRoles(ctx.roles);
@@ -86,6 +101,9 @@ export async function GET(
       fromAddress: myMailbox?.from ?? null,
       canSend:
         canSendEmail(ctx.roles) && Boolean(myMailbox?.configured) && Boolean(guest.email),
+      // Whether the "Create lead from this email" button is offered — the
+      // POST enforces the same rule, this only hides a button that would 403.
+      canOpenLeads: canMutateLeads(ctx.roles),
       // admins get a mailbox switcher
       mailboxOptions: ctx.roles.includes("ADMIN")
         ? configuredMailboxes().map((m) => ({ id: m.id, label: m.label }))

@@ -15,6 +15,7 @@
  */
 import { prisma } from "./prisma";
 import { fence } from "./ai/safety";
+import { currencySymbol } from "./currency";
 
 export interface LeadCard {
   enquiryId: string;
@@ -214,7 +215,7 @@ export async function buildLeadDossier(enquiryId: string): Promise<LeadDossier |
     `Stage: ${lead.stage} · Source: ${lead.source} · Owner: ${lead.owner ?? "unassigned"} · Campaign: ${lead.campaignLabel ?? "none"}`,
     `Phone: ${lead.phone ?? "none"} · City: ${lead.city ?? "unknown"} · Guest tags: ${e.guest.tags.join(", ") || "none"}${e.guest.isBlocked ? " · GUEST IS BLOCKED" : ""}${e.guest.isReturning ? " · returning guest" : ""}`,
     `Lead tags: ${lead.tags.join(", ") || "none"}`,
-    `Package: ${e.package ? `${e.package.name} (${e.package.durationDays}d, ₹${e.package.basePriceINR})` : "none"} · Quoted: ${e.quotedPriceINR ? `₹${e.quotedPriceINR}` : "not quoted"}`,
+    `Package: ${e.package ? `${e.package.name} (${e.package.durationDays}d, ₹${e.package.basePriceINR})` : "none"} · Quoted: ${e.quotedPriceINR ? `${currencySymbol(e.currency)}${e.quotedPriceINR}` : "not quoted"}`,
     `Created: ${lead.createdAt} · Last activity: ${lead.lastActivityAt} (times are IST)`,
     e.lostReason ? `Lost reason: ${e.lostReason}` : "",
     "",

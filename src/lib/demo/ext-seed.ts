@@ -119,6 +119,12 @@ export interface DemoCresentSend {
 }
 
 export interface DemoExt {
+  /** State for the features merged from main in December 2026 (ext-dec.ts):
+   *  rooms and stays, visit history, clinical forms, analytics dashboards,
+   *  resource links, attendance and billing settings. Optional and built on
+   *  first use, so an older payload keeps working. */
+  dec?: import("./dec-seed").DemoDec;
+
   /** State for the features merged from main in October 2026 (ext-oct.ts).
    *  Optional and built on first use, so a payload seeded before October
    *  keeps working instead of being thrown away. */

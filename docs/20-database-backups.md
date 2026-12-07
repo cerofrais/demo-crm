@@ -33,6 +33,28 @@ so a periodic manual tarball is usually enough.
 
 ---
 
+## Copy to a second machine
+
+On zotac, [`scripts/backup-offsite.sh`](../scripts/backup-offsite.sh) copies
+the dumps and the uploaded files to `harsha-pc-ubuntu`, under
+`~/tre-zotac-backups`:
+
+- `db/` — the latest dump only; older history stays on zotac.
+- `files/` — a mirror of the MinIO data, refreshed at boot and every 6 hours.
+
+It is installed outside the checkout, at `~/tre-offsite/backup-offsite.sh`, so
+copy it there again after changing it. Its log is `~/tre-offsite/offsite.log`.
+
+```cron
+@reboot sleep 120 && $HOME/tre-offsite/backup-offsite.sh --fresh >> $HOME/tre-offsite/offsite.log 2>&1
+10,40 * * * * $HOME/tre-offsite/backup-offsite.sh >> $HOME/tre-offsite/offsite.log 2>&1
+```
+
+It stops copying when the other machine has less than 8 GB free. `.env` is not
+copied: health records need its `HEALTH_ENCRYPTION_KEY` to be read.
+
+---
+
 ## Set up the schedule
 
 The script itself has no scheduler built in — it's a plain script, run by

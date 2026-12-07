@@ -20,6 +20,30 @@
  */
 import type { Prisma } from "@prisma/client";
 
+/**
+ * What the lead drawer's hard delete confirmation says is destroyed. One entry
+ * per table that DELETE /api/enquiries/:id?mode=hard empties for the GUEST —
+ * every lead of theirs, not only the one being deleted. The dialog once
+ * promised calls, messages and documents would stay long after the route had
+ * started deleting them, so hard-delete-promise.test.ts holds the two together.
+ */
+export const LEAD_HARD_DELETE_DESTROYS = {
+  message: "WhatsApp and email messages",
+  call: "Calls, with their transcripts and links to recordings",
+  document: "Documents and file attachments",
+  activity: "Activity history",
+  aiDecision: "AI analysis records",
+} as const;
+
+/**
+ * The activity rows that say who destroyed a lead: lead_hard_deleted from the
+ * lead drawer, lead_purged from the Deleted Leads archive. Both are keyed to
+ * the guest with no enquiryId. The drawer's hard delete wipes activity for the
+ * whole guest, so it has to step around these, or deleting a guest's next lead
+ * would erase the record of the last. Deleting the GUEST still takes them.
+ */
+export const LEAD_DELETION_RECORDS = ["lead_hard_deleted", "lead_purged"];
+
 export function guestResetAfterHardDelete(guest: {
   isBlocked: boolean;
 }): Prisma.GuestUpdateInput {

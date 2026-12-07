@@ -4,6 +4,8 @@ import { logger } from "./logger";
 import { sendWhatsAppMessage, sendWhatsAppMedia } from "./whatsapp";
 import { tagWhatsAppNumberUsed } from "./whatsapp-number-tag";
 import { getObjectBuffer } from "./storage";
+import { fillAutoReplyParams, isTemplateReply } from "./whatsapp-autoreply-template";
+import { sendTemplateToGuest } from "./whatsapp-template-send";
 
 /**
  * WhatsApp auto-reply — see prisma/schema.prisma's AutoReply model. Matching
@@ -17,6 +19,14 @@ export interface AutoReplyDTO {
   kind: AutoReplyKind;
   triggerWord: string | null;
   replyText: string;
+  /** Set together when this rule answers with an approved Meta template
+   *  instead of free text — Cloud API numbers only. */
+  templateName: string | null;
+  templateLanguage: string | null;
+  templateParams: string[];
+  /** The picture a header-image template sends above its text. */
+  templateHeaderDocumentId: string | null;
+  templateHeader: { id: string; filename: string; mimeType: string; sizeBytes: number } | null;
   enabled: boolean;
   activeFromMin: number | null;
   activeToMin: number | null;
@@ -33,6 +43,11 @@ interface AutoReplyRow {
   kind: AutoReplyKind;
   triggerWord: string | null;
   replyText: string;
+  templateName: string | null;
+  templateLanguage: string | null;
+  templateParams: string[];
+  templateHeaderDocumentId: string | null;
+  templateHeaderDocument?: { id: string; filename: string; mimeType: string; sizeBytes: number } | null;
   enabled: boolean;
   activeFromMin: number | null;
   activeToMin: number | null;
@@ -49,6 +64,11 @@ function toDTO(row: AutoReplyRow): AutoReplyDTO {
     kind: row.kind,
     triggerWord: row.triggerWord,
     replyText: row.replyText,
+    templateName: row.templateName,
+    templateLanguage: row.templateLanguage,
+    templateParams: row.templateParams,
+    templateHeaderDocumentId: row.templateHeaderDocumentId,
+    templateHeader: row.templateHeaderDocument ?? null,
     enabled: row.enabled,
     activeFromMin: row.activeFromMin,
     activeToMin: row.activeToMin,
@@ -80,6 +100,7 @@ export function isWithinSchedule(
 /** Hydrated on every read/write so the settings UI can name the file. */
 const ATTACHMENT_INCLUDE = {
   attachmentDocument: { select: { id: true, filename: true, mimeType: true, sizeBytes: true } },
+  templateHeaderDocument: { select: { id: true, filename: true, mimeType: true, sizeBytes: true } },
 } as const;
 
 export async function listAutoReplies(numberId?: string): Promise<AutoReplyDTO[]> {
@@ -96,6 +117,10 @@ export async function createAutoReply(input: {
   kind?: AutoReplyKind;
   triggerWord?: string | null;
   replyText: string;
+  templateName?: string | null;
+  templateLanguage?: string | null;
+  templateParams?: string[];
+  templateHeaderDocumentId?: string | null;
   activeFromMin?: number | null;
   activeToMin?: number | null;
   attachmentDocumentId?: string | null;
@@ -109,6 +134,12 @@ export async function createAutoReply(input: {
       // Welcome replies are event-driven (new number), never text-matched.
       triggerWord: input.kind === "welcome" ? null : input.triggerWord?.trim() || null,
       replyText: input.replyText,
+      // A welcome reply is a plain greeting on whichever line the guest wrote
+      // to, so it stays free text; templates belong to trigger rules.
+      templateName: input.kind === "welcome" ? null : input.templateName ?? null,
+      templateLanguage: input.kind === "welcome" ? null : input.templateLanguage ?? null,
+      templateParams: input.kind === "welcome" ? [] : input.templateParams ?? [],
+      templateHeaderDocumentId: input.kind === "welcome" ? null : input.templateHeaderDocumentId ?? null,
       activeFromMin: input.activeFromMin ?? null,
       activeToMin: input.activeToMin ?? null,
       attachmentDocumentId: input.attachmentDocumentId ?? null,
@@ -123,6 +154,12 @@ export async function updateAutoReply(
   input: {
     triggerWord?: string | null;
     replyText?: string;
+    /** Set together, or all null to turn a template rule back into free
+     *  text. Vetted against Meta by the route before it gets here. */
+    templateName?: string | null;
+    templateLanguage?: string | null;
+    templateParams?: string[];
+    templateHeaderDocumentId?: string | null;
     enabled?: boolean;
     activeFromMin?: number | null;
     activeToMin?: number | null;
@@ -135,6 +172,12 @@ export async function updateAutoReply(
     data: {
       ...(input.triggerWord !== undefined && { triggerWord: input.triggerWord?.trim() || null }),
       ...(input.replyText !== undefined && { replyText: input.replyText }),
+      ...(input.templateName !== undefined && { templateName: input.templateName }),
+      ...(input.templateLanguage !== undefined && { templateLanguage: input.templateLanguage }),
+      ...(input.templateParams !== undefined && { templateParams: input.templateParams }),
+      ...(input.templateHeaderDocumentId !== undefined && {
+        templateHeaderDocumentId: input.templateHeaderDocumentId,
+      }),
       ...(input.enabled !== undefined && { enabled: input.enabled }),
       ...(input.activeFromMin !== undefined && { activeFromMin: input.activeFromMin }),
       ...(input.activeToMin !== undefined && { activeToMin: input.activeToMin }),
@@ -198,7 +241,7 @@ export async function maybeSendAutoReply(params: {
     const rows = await prisma.autoReply.findMany({
       where: { numberId: number.id, enabled: true },
       orderBy: { createdAt: "asc" },
-      include: { attachmentDocument: true },
+      include: { attachmentDocument: true, templateHeaderDocument: true },
     });
     // Schedule gate applies uniformly — an out-of-window welcome doesn't fall
     // back to a trigger reply either; it's simply quiet hours for that rule.
@@ -218,6 +261,12 @@ export async function maybeSendAutoReply(params: {
     });
     if (recentlyReplied) return;
 
+    // A template rule answers with one of Meta's approved templates instead
+    // of free text, and then the attachment and the stored reply text are
+    // both beside the point: the template carries its own header media, and
+    // what reaches the guest is re-read from Meta at send time.
+    const viaTemplate = isTemplateReply(match);
+
     const base = {
       guestId,
       enquiryId: enquiryId ?? null,
@@ -229,22 +278,60 @@ export async function maybeSendAutoReply(params: {
       toEmail: phone,
       // Recorded on the message so the thread renders the file, same as any
       // other attachment.
-      attachmentDocumentId: match.attachmentDocumentId,
+      attachmentDocumentId: viaTemplate ? null : match.attachmentDocumentId,
+      // Keeps the template's name beside what it said, the same as a
+      // template a rep sends by hand — see Message.metaTemplateName.
+      metaTemplateName: viaTemplate ? match.templateName : null,
     };
 
     try {
-      const doc = match.attachmentDocument;
-      // With a file, the reply text rides along as the media caption rather
-      // than being sent as a second message — one notification, not two.
-      const res = doc
-        ? await sendWhatsAppMedia(number, phone, {
-            mimeType: doc.mimeType,
-            fileName: doc.filename,
-            base64: (await getObjectBuffer(doc.storageKey)).toString("base64"),
-            caption: match.replyText,
-          })
-        : await sendWhatsAppMessage(number, phone, match.replyText);
-      await prisma.message.create({ data: { ...base, externalId: res.externalId, status: "sent" } });
+      let externalId: string | null;
+      let body = match.replyText;
+
+      if (viaTemplate) {
+        // The placeholder values are filled in per guest — the first one of
+        // these templates is almost always the guest's own name.
+        const guest = await prisma.guest.findUnique({
+          where: { id: guestId },
+          select: { fullName: true },
+        });
+        const header = match.templateHeaderDocument;
+        const sent = await sendTemplateToGuest(number, phone, {
+          name: match.templateName!,
+          language: match.templateLanguage!,
+          params: fillAutoReplyParams(match.templateParams, guest ?? {}),
+          // Uploaded to Meta on every reply: a media id is good for one send,
+          // so it cannot be uploaded once when the rule is saved.
+          ...(header
+            ? {
+                headerImage: {
+                  storageKey: header.storageKey,
+                  mimeType: header.mimeType,
+                  filename: header.filename,
+                },
+              }
+            : {}),
+        });
+        externalId = sent.externalId;
+        // What the guest will actually read, not the raw body with {{1}} in
+        // it — the rep has to be able to read the reply back.
+        body = sent.body;
+      } else {
+        const doc = match.attachmentDocument;
+        // With a file, the reply text rides along as the media caption rather
+        // than being sent as a second message — one notification, not two.
+        const res = doc
+          ? await sendWhatsAppMedia(number, phone, {
+              mimeType: doc.mimeType,
+              fileName: doc.filename,
+              base64: (await getObjectBuffer(doc.storageKey)).toString("base64"),
+              caption: match.replyText,
+            })
+          : await sendWhatsAppMessage(number, phone, match.replyText);
+        externalId = res.externalId;
+      }
+
+      await prisma.message.create({ data: { ...base, body, externalId, status: "sent" } });
       await tagWhatsAppNumberUsed(guestId, number.phoneNumber);
     } catch (err) {
       logger.error({ err, guestId, numberId: number.id }, "whatsapp auto-reply send failed");
@@ -269,6 +356,7 @@ export async function maybeSendAutoReply(params: {
           numberLabel: number.label,
           line: number.phoneNumber,
           autoReplyId: match.id,
+          ...(viaTemplate ? { metaTemplateName: match.templateName } : {}),
           to: phone,
         },
       },

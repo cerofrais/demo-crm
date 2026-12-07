@@ -17,8 +17,20 @@
  */
 import { prisma } from "./prisma";
 import { isPostBookingStage } from "./rbac";
+import { addGuestTag } from "./tags-service";
 
 const VISITED_STAGES = ["booking_confirmed", "converted"] as const;
+
+/**
+ * The tag every guest who has CONVERTED at least once carries — a lead of theirs
+ * reached Converted (checked in / completed). Narrower than "has visited" above:
+ * a confirmed booking that has not happened yet makes someone a returning guest
+ * for the next lead, but they have not stayed until a lead converts.
+ *
+ * Only ever added, never taken off. "At least once" is the point: a lead moved
+ * back out of Converted, or later deleted, does not un-stay the guest.
+ */
+export const STAY_TAG = "stay";
 
 /** A bulk-import batch tag for guests who have stayed before. */
 export function isStayGuestTag(tag: string): boolean {
@@ -26,8 +38,9 @@ export function isStayGuestTag(tag: string): boolean {
 }
 
 /**
- * Recompute Guest.isReturning from their leads and tags. Call after a lead's
- * stage moves into or out of Booking Confirmed / Converted.
+ * Recompute Guest.isReturning from their leads and tags, and give a guest whose
+ * lead has Converted the `stay` tag. Call after a lead's stage moves into or
+ * out of Booking Confirmed / Converted.
  */
 export async function refreshGuestVisited(guestId: string): Promise<boolean> {
   const guest = await prisma.guest.findUnique({
@@ -39,6 +52,12 @@ export async function refreshGuestVisited(guestId: string): Promise<boolean> {
     where: { guestId, deletedAt: null, stage: { in: [...VISITED_STAGES] } },
   });
   const visited = booked > 0 || guest.tags.some(isStayGuestTag);
+
+  if (!guest.tags.includes(STAY_TAG)) {
+    const converted = await prisma.enquiry.count({ where: { guestId, deletedAt: null, stage: "converted" } });
+    if (converted > 0) await addGuestTag(guestId, STAY_TAG, "system");
+  }
+
   if (visited !== guest.isReturning) {
     await prisma.guest.update({ where: { id: guestId }, data: { isReturning: visited } });
   }

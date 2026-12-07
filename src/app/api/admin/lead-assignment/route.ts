@@ -14,9 +14,6 @@ import {
 
 export const dynamic = "force-dynamic";
 
-// Keep in sync with LEAD_ASSIGNMENT_CATEGORIES in lib/lead-assignment.ts —
-// this fell out of sync when "google_sheets" was added there, which broke
-// saving that category's settings from the admin page.
 const patchSchema = z.object({
   // Derived from LEAD_ASSIGNMENT_CATEGORIES, never re-listed. A hardcoded
   // copy here would reject a newly added channel with a 4xx that carries no

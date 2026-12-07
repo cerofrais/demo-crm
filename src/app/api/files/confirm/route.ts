@@ -10,6 +10,7 @@ import {
   deleteObject,
   isAllowedUploadType,
 } from "@/lib/storage";
+import { assertAttachableToForm } from "@/lib/clinical-forms/service";
 import type { DocumentCategory } from "@prisma/client";
 
 export const dynamic = "force-dynamic";
@@ -43,6 +44,19 @@ export async function POST(req: NextRequest) {
         "BAD_REQUEST",
         "Upload metadata does not match the signed request",
         400,
+      );
+    }
+
+    // Checked against the SIGNED guest and category, not the client's copy.
+    if (input.clinicalFormId) {
+      await assertAttachableToForm(
+        {
+          clinicalFormId: input.clinicalFormId,
+          guestId: binding.guestId ?? null,
+          enquiryId: binding.enquiryId ?? null,
+          category: binding.category,
+        },
+        ctx.roles,
       );
     }
 
@@ -109,6 +123,17 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // A file on a clinical form is part of the medical record — the signed
+    // consent, the handwritten chart. Replacing would destroy the original, and
+    // a replacement filed against a form would move another file onto it.
+    if (clash && (clash.clinicalFormId || input.clinicalFormId)) {
+      throw new ApiError(
+        "DUPLICATE_FILENAME",
+        `A file named "${input.filename}" is already here and cannot be replaced from a clinical form. Upload it under a different name.`,
+        409,
+      );
+    }
+
     // REPLACE reuses the existing row rather than creating a new one, so
     // every message, auto-reply, welcome email and broadcast already pointing
     // at this document keeps resolving — to the new file. Creating a new row
@@ -160,6 +185,7 @@ export async function POST(req: NextRequest) {
         uploadedBy: ctx.sub,
         guestId: binding.guestId ?? undefined,
         enquiryId: binding.enquiryId ?? undefined,
+        clinicalFormId: input.clinicalFormId,
       },
     });
 
@@ -174,7 +200,12 @@ export async function POST(req: NextRequest) {
         actorRole: ctx.roles[0] ?? "STAFF",
         actorName: ctx.name,
         actionType: "doc_upload",
-        metadata: { documentId: doc.id, category: input.category, filename: input.filename },
+        metadata: {
+          documentId: doc.id,
+          category: input.category,
+          filename: input.filename,
+          ...(input.clinicalFormId ? { clinicalFormId: input.clinicalFormId } : {}),
+        },
       },
     });
 

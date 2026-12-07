@@ -296,3 +296,37 @@ export async function sendAudio(
   const data = await res.json();
   return { externalId: data?.key?.id ?? null };
 }
+
+export interface NumberOnWhatsApp {
+  /** As asked, bare digits. */
+  number: string;
+  exists: boolean;
+}
+
+/**
+ * Which of these numbers actually have a WhatsApp account.
+ *
+ * Only the Baileys/Evolution side can answer this — Meta's Cloud API has no
+ * such lookup, which is why a send to a number with no WhatsApp comes back
+ * only after the fact, as error 131026. A QR-paired instance can be asked
+ * before sending, and the answer is about the RECIPIENT, so it holds whatever
+ * line the message will eventually go out from.
+ *
+ * Numbers go in as bare digits (no "+"), the same shape sendText uses.
+ */
+export async function checkNumbersOnWhatsApp(
+  instanceName: string,
+  numbers: string[],
+): Promise<NumberOnWhatsApp[]> {
+  if (!numbers.length) return [];
+  const res = await evoFetchOk(`/chat/whatsappNumbers/${encodeURIComponent(instanceName)}`, {
+    method: "POST",
+    body: JSON.stringify({ numbers: numbers.map((n) => n.replace(/^\+/, "")) }),
+  });
+  const data: unknown = await res.json();
+  if (!Array.isArray(data)) return [];
+  return data
+    .filter((row): row is { number?: unknown; exists?: unknown } => Boolean(row) && typeof row === "object")
+    .map((row) => ({ number: String(row.number ?? "").replace(/\D/g, ""), exists: row.exists === true }))
+    .filter((row) => row.number);
+}

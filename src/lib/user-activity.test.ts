@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildRows, BUCKETS_PER_DAY, istDayStart, istToday, isDay, nowBucketFor } from "./user-activity";
+import { buildRangeRows, buildRows, BUCKETS_PER_DAY, istDayStart, istToday, isDay, nowBucketFor, periodDays } from "./user-activity";
 
 describe("IST day and slots", () => {
   it("starts the day at 00:00 IST", () => {
@@ -62,5 +62,44 @@ describe("buildRows", () => {
   it("ignores slots outside the day", () => {
     const rows = buildRows([{ sub: "a", bucket: BUCKETS_PER_DAY, n: 9 }], [], staff);
     expect(rows.find((r) => r.sub === "a")!.total).toBe(0);
+  });
+});
+
+describe("week and month", () => {
+  it("takes Monday to Sunday for a week, whatever day inside it is given", () => {
+    const expected = ["2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-28", "2026-11-29"];
+    expect(periodDays("week", "2026-11-26")).toEqual(expected);
+    expect(periodDays("week", "2026-11-23")).toEqual(expected);
+    expect(periodDays("week", "2026-11-29")).toEqual(expected);
+  });
+
+  it("takes every day of the calendar month, leap February included", () => {
+    expect(periodDays("month", "2026-11-26")).toHaveLength(30);
+    expect(periodDays("month", "2028-02-10")).toHaveLength(29);
+    expect(periodDays("month", "2026-12-05")[0]).toBe("2026-12-01");
+  });
+
+  it("totals each person across the days, and counts days with any action", () => {
+    const days = periodDays("week", "2026-11-26");
+    const staff = [{ sub: "a", name: "Asha", role: "SALES" }, { sub: "b", name: "Bala", role: null }];
+    const rows = buildRangeRows(
+      days,
+      [
+        { sub: "a", name: "Old", role: "SALES", day: "2026-11-23", n: 4, slots: 2 },
+        { sub: "a", name: "Old", role: "SALES", day: "2026-11-25", n: 6, slots: 3 },
+        { sub: "a", name: "Old", role: "SALES", day: "2026-12-02", n: 9, slots: 9 }, // outside the week
+      ],
+      staff,
+    );
+    const a = rows.find((r) => r.sub === "a")!;
+    expect(a.name).toBe("Asha");
+    expect(a.total).toBe(10);
+    expect(a.activeBuckets).toBe(5);
+    expect(a.activeDays).toBe(2);
+    expect(a.perDay[2]).toEqual({ n: 6, slots: 3 });
+    const b = rows.find((r) => r.sub === "b")!;
+    expect(b.total).toBe(0);
+    expect(b.activeDays).toBe(0);
+    expect(rows[0].sub).toBe("a"); // most active first
   });
 });

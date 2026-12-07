@@ -267,9 +267,15 @@ export interface PushPayload {
   campaignLabel?: string;
   packagePreference?: string;
   intakeNotes?: string;
+  /** The sheet's own tags, sent the way the n8n workflow sends them. */
+  tags?: string[];
 }
 
-export function buildPushPayload(lead: SheetLead, sheetCampaignLabel: string | null): { payload: PushPayload; externalRef: string } {
+export function buildPushPayload(
+  lead: SheetLead,
+  sheetCampaignLabel: string | null,
+  sheetTags: string[] = [],
+): { payload: PushPayload; externalRef: string } {
   const source = lead.platform === "ig" ? "instagram" : lead.platform === "fb" || lead.metaId ? "facebook" : "other";
   const campaignLabel =
     sheetCampaignLabel?.trim() || canonicalCampaign(lead) || lead.campaignName || lead.adsetName || lead.adName || undefined;
@@ -291,6 +297,7 @@ export function buildPushPayload(lead: SheetLead, sheetCampaignLabel: string | n
       ...(campaignLabel ? { campaignLabel } : {}),
       ...(interestTag(lead.answers) ? { packagePreference: interestTag(lead.answers) } : {}),
       intakeNotes: notes.join("\n"),
+      ...(sheetTags.length ? { tags: sheetTags } : {}),
     },
     // Same key n8n sends, so whichever of the two gets there second is
     // recognised as the same lead rather than opening a second card.

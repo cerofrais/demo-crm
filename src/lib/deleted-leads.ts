@@ -9,23 +9,25 @@
  * lead swept by the auto-delete job was effectively unreachable even though
  * all its history was still sitting in the database.
  *
- * This reads that history back. Everything here is read-only: no route in this
- * feature writes, restores, or purges — recovering a lead is deliberately not
- * part of it.
+ * This reads that history back, and offers the two ways out of the archive:
+ * restoreDeletedLead() puts a lead back on the board, hardDeleteLead()
+ * destroys it for good. Everything else here is read-only.
  *
  * Note the distinction from a HARD delete (guest-delete.ts), which wipes the
  * rows outright and leaves nothing for this to find.
  */
-import type { Prisma } from "@prisma/client";
+import type { Prisma, LeadSource } from "@prisma/client";
 import { tagListFilter, type TagMatch } from "./tag-match";
 import { prisma } from "./prisma";
 import { logger } from "./logger";
 import { deleteObject } from "./storage";
 import { guestResetAfterHardDelete } from "./hard-delete-guest";
+import { NOT_A_CLINICAL_ATTACHMENT } from "./clinical-forms/ownership";
 import { refreshGuestVisited } from "./guest-visits";
 import { recomputeWhatsAppLineTags } from "./whatsapp-number-tag";
 import { formatActionLabel } from "./activity-log";
 import { mergeLeadTags, sortTags } from "./lead-tags";
+import { sourceWhere } from "./lead-source";
 import { getStaffNamesBatch } from "./enquiries";
 
 export interface DeletedLeadListItemDTO {
@@ -37,6 +39,7 @@ export interface DeletedLeadListItemDTO {
   /** The stage the lead was sitting in when it was deleted. */
   stage: string;
   source: string;
+  websiteForm: string | null;
   campaignLabel: string | null;
   assignedToName: string | null;
   deletedAt: string;
@@ -60,6 +63,7 @@ export interface DeletedLeadListItemDTO {
 export interface DeletedLeadDetailDTO extends DeletedLeadListItemDTO {
   lostReason: string | null;
   quotedPriceINR: number | null;
+  currency: string;
   proposedDates: string | null;
   intakeNotes: string | null;
   aiScore: number | null;
@@ -123,7 +127,7 @@ export interface DeletedLeadFilters {
 function buildWhere(filters: DeletedLeadFilters) {
   const q = filters.q?.trim();
   return {
-    ...(filters.source ? { source: filters.source as Prisma.EnquiryWhereInput["source"] } : {}),
+    ...(filters.source ? sourceWhere<LeadSource>(filters.source) : {}),
     ...(filters.tags?.length ? { tags: tagListFilter(filters.tags, filters.tagMatch ?? "any") } : {}),
     deletedAt: {
       not: null,
@@ -162,6 +166,7 @@ export async function listDistinctDeletedLeadTags(): Promise<string[]> {
     select: {
       tags: true,
       source: true,
+      websiteForm: true,
       campaignLabel: true,
       isReturningFlag: true,
       guest: { select: { dateOfBirth: true, isReturning: true, phone: true } },
@@ -249,6 +254,7 @@ export async function listDeletedLeads(
       guestEmail: e.guest.email,
       stage: e.stage,
       source: e.source,
+      websiteForm: e.websiteForm,
       campaignLabel: e.campaignLabel,
       assignedToName:
         (e.assignedToSub ? ownerNames.get(e.assignedToSub) : null) ?? e.assignedToName,
@@ -314,8 +320,12 @@ export async function hardDeleteLead(
   // never be purged in one step from here.
   if (!lead) return null;
 
+  // Clinical forms belong to the guest, who outlives the purge, so a file on
+  // one is kept even if it somehow carries this lead's id (the database
+  // unlinks it from the lead).
+  const purgedDocuments = { enquiryId, ...NOT_A_CLINICAL_ATTACHMENT };
   const docs = await prisma.document.findMany({
-    where: { enquiryId },
+    where: purgedDocuments,
     select: { storageKey: true },
   });
   const recordings = await prisma.call.count({ where: { enquiryId, recordingUrl: { not: null } } });
@@ -334,7 +344,7 @@ export async function hardDeleteLead(
     prisma.aiDecision.deleteMany({ where: { enquiryId } }),
     prisma.message.deleteMany({ where: { enquiryId } }),
     prisma.call.deleteMany({ where: { enquiryId } }),
-    prisma.document.deleteMany({ where: { enquiryId } }),
+    prisma.document.deleteMany({ where: purgedDocuments }),
     prisma.activity.deleteMany({ where: { enquiryId } }),
     prisma.enquiry.delete({ where: { id: enquiryId } }),
     // Written in the same transaction, deliberately keyed to the GUEST with no
@@ -433,6 +443,7 @@ export async function getDeletedLead(id: string): Promise<DeletedLeadDetailDTO |
     guestEmail: e.guest.email,
     stage: e.stage,
     source: e.source,
+    websiteForm: e.websiteForm,
     campaignLabel: e.campaignLabel,
     assignedToName: ownerName,
     deletedAt: e.deletedAt!.toISOString(),
@@ -448,6 +459,7 @@ export async function getDeletedLead(id: string): Promise<DeletedLeadDetailDTO |
     },
     lostReason: e.lostReason,
     quotedPriceINR: e.quotedPriceINR,
+    currency: e.currency,
     proposedDates: e.proposedDates,
     intakeNotes: e.intakeNotes,
     tags: mergeLeadTags(e.tags, e.guest, e),
@@ -509,4 +521,61 @@ export async function getDeletedLead(id: string): Promise<DeletedLeadDetailDTO |
       createdAt: d.createdAt.toISOString(),
     })),
   };
+}
+
+/**
+ * Put a soft-deleted lead back on the board.
+ *
+ * The lead returns to the stage it was in — restoring is undoing a delete,
+ * not deciding where the lead now belongs. (This is deliberately unlike
+ * reviveEnquiryIfDeleted, which moves a lead to Pipeline: that fires when a
+ * guest writes back in, which IS new information about where they are.)
+ *
+ * `lostAt` is cleared, and that is the part worth explaining. The deletion
+ * sweep soft-deletes anything sitting in Lost whose lostAt is older than
+ * autoDeleteDays — so restoring a lead that was swept, without clearing it,
+ * puts it back in front of a sweep that will take it again on the next tick.
+ * The restore would look like it worked and the lead would disappear again
+ * with nothing on screen to say why. A null lostAt is never matched by the
+ * sweep, which is the same state as every lead that predates the column, so
+ * a human stepping in stops the clock rather than restarting it.
+ *
+ * Returns null when there is no soft-deleted lead with that id — including
+ * when the lead exists but is live, so restoring twice is a no-op rather
+ * than an error.
+ */
+export async function restoreDeletedLead(
+  id: string,
+  actor: { sub: string; name: string; role: string },
+): Promise<{ id: string; stage: string; wasLost: boolean } | null> {
+  const lead = await prisma.enquiry.findFirst({
+    where: { id, deletedAt: { not: null } },
+    select: { id: true, guestId: true, stage: true, lostAt: true, deletedAt: true },
+  });
+  if (!lead) return null;
+
+  await prisma.enquiry.update({
+    where: { id },
+    data: { deletedAt: null, lostAt: null, lastActivityAt: new Date() },
+  });
+
+  await prisma.activity.create({
+    data: {
+      enquiryId: id,
+      guestId: lead.guestId,
+      actorSub: actor.sub,
+      actorRole: actor.role,
+      actorName: actor.name,
+      actionType: "lead_restored",
+      metadata: {
+        stage: lead.stage,
+        deletedAt: lead.deletedAt?.toISOString() ?? null,
+        // Recorded because it changes what happens next: this lead will no
+        // longer be auto-deleted from Lost unless it leaves and re-enters.
+        clearedLostClock: lead.lostAt !== null,
+      },
+    },
+  });
+
+  return { id, stage: lead.stage, wasLost: lead.stage === "lost" };
 }

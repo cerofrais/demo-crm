@@ -1,11 +1,12 @@
 "use client";
 
-import { Fragment, useEffect, useState, useCallback } from "react";
+import { Fragment, useEffect, useMemo, useState, useCallback } from "react";
 import Link from "next/link";
 import { Phone, PhoneIncoming, PhoneOutgoing, PhoneMissed, Filter, RefreshCw, FileText, ChevronDown, UserPlus } from "lucide-react";
 import { PageHeader } from "@/components/app/page-header";
 import { Card, Badge, Button, Input, Select, ScoreBadge } from "@/components/ui";
 import { RecordingPlayer } from "@/components/calls/recording-player";
+import { CallsChart } from "@/components/calls/calls-chart";
 import { NewLeadDialog } from "@/components/leads/new-lead-dialog";
 import { TagFilterBar } from "@/components/leads/tag-filter-bar";
 import { sortTags } from "@/lib/lead-tags";
@@ -13,6 +14,7 @@ import type { TagMatch } from "@/lib/tag-match";
 import { api } from "@/lib/client";
 import { cn, formatIST } from "@/lib/utils";
 import type { CallDTO } from "@/lib/calls";
+import type { CallStats, GranularityChoice } from "@/lib/call-stats";
 import type { EnquiryDTO } from "@/lib/types";
 
 const STATUS_COLOR: Record<string, string> = {
@@ -69,6 +71,18 @@ function GuestLink({ call, className }: { call: CallDTO; className?: string }) {
   );
 }
 
+/** Today and a few days back, as Indian calendar days — what the quick ranges fill in. */
+const istToday = () => new Date(Date.now() + 330 * 60_000).toISOString().slice(0, 10);
+const daysBefore = (day: string, n: number) => new Date(Date.parse(`${day}T00:00:00Z`) - n * 86_400_000).toISOString().slice(0, 10);
+
+const QUICK_RANGES: { label: string; range: (today: string) => [string, string] }[] = [
+  { label: "Today", range: (t) => [t, t] },
+  { label: "7 days", range: (t) => [daysBefore(t, 6), t] },
+  { label: "30 days", range: (t) => [daysBefore(t, 29), t] },
+  { label: "This month", range: (t) => [`${t.slice(0, 8)}01`, t] },
+  { label: "All time", range: () => ["", ""] },
+];
+
 export function CallsWorkspace({ canCreateLead }: { canCreateLead: boolean }) {
   const [tab, setTab] = useState<"all" | "unattended">("all");
   const [calls, setCalls] = useState<CallDTO[]>([]);
@@ -84,6 +98,12 @@ export function CallsWorkspace({ canCreateLead }: { canCreateLead: boolean }) {
   const [availableTags, setAvailableTags] = useState<string[]>([]);
   const [activeTags, setActiveTags] = useState<string[]>([]);
   const [tagMatch, setTagMatch] = useState<TagMatch>("any");
+  // The chart and the three totals count every call the filters select, not
+  // just the page of the list that is loaded.
+  const [stats, setStats] = useState<CallStats | null>(null);
+  const [statsLoading, setStatsLoading] = useState(true);
+  const [granularity, setGranularity] = useState<GranularityChoice>("auto");
+  const [refreshTick, setRefreshTick] = useState(0);
 
   useEffect(() => {
     api
@@ -92,8 +112,8 @@ export function CallsWorkspace({ canCreateLead }: { canCreateLead: boolean }) {
       .catch(() => {});
   }, []);
 
-  const load = useCallback(async (cursor?: string) => {
-    setLoading(true);
+  // Every filter, as the query the list and the chart both send.
+  const filterQuery = useMemo(() => {
     const params = new URLSearchParams();
     if (tab === "unattended") {
       params.set("unattended", "true");
@@ -107,6 +127,12 @@ export function CallsWorkspace({ canCreateLead }: { canCreateLead: boolean }) {
     }
     if (dateFrom) params.set("from", dateFrom);
     if (dateTo) params.set("to", dateTo);
+    return params.toString();
+  }, [tab, direction, status, dateFrom, dateTo, activeTags, tagMatch]);
+
+  const load = useCallback(async (cursor?: string) => {
+    setLoading(true);
+    const params = new URLSearchParams(filterQuery);
     if (cursor) params.set("cursor", cursor);
 
     const data = await api.get<{ items: CallDTO[]; nextCursor: string | null }>(`/api/calls?${params}`);
@@ -117,12 +143,27 @@ export function CallsWorkspace({ canCreateLead }: { canCreateLead: boolean }) {
     }
     setNextCursor(data.nextCursor);
     setLoading(false);
-  }, [tab, direction, status, dateFrom, dateTo, activeTags, tagMatch]);
+  }, [filterQuery]);
 
   useEffect(() => { load(); }, [load]);
 
-  const totalDuration = calls.reduce((s, c) => s + c.durationSec, 0);
-  const withRecording = calls.filter((c) => c.hasRecording).length;
+  useEffect(() => {
+    let current = true;
+    setStatsLoading(true);
+    const params = new URLSearchParams(filterQuery);
+    params.set("gran", granularity);
+    api
+      .get<CallStats>(`/api/calls/stats?${params}`)
+      .then((s) => current && setStats(s))
+      .catch(() => current && setStats(null))
+      .finally(() => current && setStatsLoading(false));
+    return () => {
+      current = false;
+    };
+  }, [filterQuery, granularity, refreshTick]);
+
+  const today = istToday();
+  const quickActive = (range: [string, string]) => dateFrom === range[0] && dateTo === range[1];
 
   function switchTab(next: "all" | "unattended") {
     if (next === tab) return;
@@ -167,9 +208,9 @@ export function CallsWorkspace({ canCreateLead }: { canCreateLead: boolean }) {
       {/* Stats row */}
       <div className="grid grid-cols-3 gap-3 p-4 pb-0 md:p-6 md:pb-0">
         {[
-          { label: tab === "unattended" ? "Unclaimed Callers" : "Total Calls", value: calls.length },
-          { label: "Total Duration", value: fmt(totalDuration) },
-          { label: "With Recordings", value: withRecording },
+          { label: tab === "unattended" ? "Unclaimed Callers" : "Total Calls", value: stats ? stats.total.toLocaleString("en-IN") : "—" },
+          { label: "Total Duration", value: stats ? fmt(stats.totalDurationSec) : "—" },
+          { label: "With Recordings", value: stats ? stats.withRecording.toLocaleString("en-IN") : "—" },
         ].map((s) => (
           <Card key={s.label} className="p-4">
             <p className="text-xs text-muted-foreground">{s.label}</p>
@@ -200,7 +241,27 @@ export function CallsWorkspace({ canCreateLead }: { canCreateLead: boolean }) {
         )}
         <Input type="date" value={dateFrom} onChange={(e) => setDateFrom(e.target.value)} className="w-36 lg:h-8 lg:text-xs" placeholder="From" />
         <Input type="date" value={dateTo} onChange={(e) => setDateTo(e.target.value)} className="w-36 lg:h-8 lg:text-xs" placeholder="To" />
-        <Button size="sm" variant="outline" onClick={() => load()} className="h-8 gap-1 text-xs">
+        <div role="group" aria-label="Quick date ranges" className="flex flex-wrap gap-1">
+          {QUICK_RANGES.map((q) => {
+            const range = q.range(today);
+            return (
+              <Button
+                key={q.label}
+                size="sm"
+                variant={quickActive(range) ? "primary" : "outline"}
+                aria-pressed={quickActive(range)}
+                onClick={() => {
+                  setDateFrom(range[0]);
+                  setDateTo(range[1]);
+                }}
+                className="h-8 text-xs"
+              >
+                {q.label}
+              </Button>
+            );
+          })}
+        </div>
+        <Button size="sm" variant="outline" onClick={() => { load(); setRefreshTick((n) => n + 1); }} className="h-8 gap-1 text-xs">
           <RefreshCw className="h-3 w-3" /> Refresh
         </Button>
       </div>
@@ -220,6 +281,10 @@ export function CallsWorkspace({ canCreateLead }: { canCreateLead: boolean }) {
           />
         </div>
       )}
+
+      {/* The bird's-eye view: the same filters, counted per rep. The missed-callers
+          queue has no rep to count, so it keeps just its list. */}
+      {tab === "all" && <CallsChart stats={stats} loading={statsLoading} choice={granularity} onChoice={setGranularity} />}
 
       {/* Phone: card list */}
       <div className="space-y-2 p-4 md:hidden">

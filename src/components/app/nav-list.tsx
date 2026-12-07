@@ -9,6 +9,7 @@ import {
   UserSearch,
   HeartPulse,
   Package,
+  BedDouble,
   Ticket,
   FolderOpen,
   BarChart3,
@@ -25,6 +26,8 @@ import {
   Trash2,
   Bot,
   Database,
+  CalendarCheck,
+  PieChart,
   LogOut,
   type LucideIcon,
 } from "lucide-react";
@@ -37,6 +40,7 @@ export const NAV_ICONS: Record<string, LucideIcon> = {
   UserSearch,
   HeartPulse,
   Package,
+  BedDouble,
   Ticket,
   FolderOpen,
   BarChart3,
@@ -52,6 +56,8 @@ export const NAV_ICONS: Record<string, LucideIcon> = {
   History,
   Bot,
   Database,
+  CalendarCheck,
+  PieChart,
 };
 
 export interface NavItem {
@@ -85,7 +91,11 @@ export function NavList({
     <nav className="scrollbar-thin min-h-0 flex-1 space-y-1 overflow-y-auto px-3 py-2">
       {nav.map((item) => {
         const Icon = NAV_ICONS[item.icon] ?? LayoutDashboard;
-        const active = isActive(pathname, item.href);
+        // A page with its own entry under another's path (/guests/visits under
+        // /guests) lights only its own.
+        const active =
+          isActive(pathname, item.href) &&
+          !nav.some((other) => other.href.startsWith(item.href + "/") && isActive(pathname, other.href));
         return (
           <Link
             key={item.href}

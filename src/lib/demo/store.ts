@@ -14,9 +14,12 @@ const STORAGE_KEY = "meridian_demo_data_v1";
 //      chases, and the state behind September's features (email auto-replies
 //      and auto-tags, routing rules, shifts, health records, the weekly client
 //      report and lead-sheet checks).
+// v5 — rooms and stays, visit history, clinical forms, guest UHIDs, saved
+//      analytics dashboards, resource links and attendance, for the features
+//      merged from main in December.
 // Bumping forces a reseed; without it a stale payload renders the new pages
 // empty, which reads as a bug rather than as an out-of-date cache.
-const SEED_VERSION = 4;
+const SEED_VERSION = 5;
 
 let cache: DemoData | null = null;
 const listeners = new Set<() => void>();

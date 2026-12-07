@@ -3,6 +3,7 @@ import { z } from "zod";
 import { handle, ok, requireSession, ApiError } from "@/lib/api";
 import { can } from "@/lib/rbac";
 import { prisma } from "@/lib/prisma";
+import { taskDeleteRefusal, TASK_DELETE_MESSAGE } from "@/lib/task-delete";
 import type { TaskStatus } from "@prisma/client";
 
 export const dynamic = "force-dynamic";
@@ -76,19 +77,24 @@ export async function PATCH(
 }
 
 /**
- * DELETE /api/tasks/:id — erase a task outright. Admin only (leads.delete).
+ * DELETE /api/tasks/:id — erase a task outright.
  *
- * Exists for a task that should never have been raised — chiefly a duplicate
- * doctor review, or one on a lead that has since gone elsewhere. Cancelling
- * such a task leaves it in the completed list looking like a decision someone
- * made; erasing it is the honest outcome for something that was never a real
- * item of work.
+ * An Admin may erase any task; anyone else may erase an open task they
+ * created themselves. See lib/task-delete.ts for the rule and for why a
+ * system-raised task is not "yours" merely because your name is on its
+ * createdBy.
+ *
+ * Exists for a task that should never have been raised — a duplicate doctor
+ * review, one on a lead that has since gone elsewhere, or a follow-up typed
+ * onto the wrong lead. Cancelling such a task leaves it in the completed list
+ * looking like a decision someone made; erasing it is the honest outcome for
+ * something that was never a real item of work.
  *
  * The lead is untouched: same stage, same owner, same history. An Activity
  * row is still written, and deliberately survives the task — it carries the
- * title and id in its metadata, so a doctor review that disappears from the
- * queue can still be accounted for afterwards. That row is the whole reason
- * this is a delete of the Task and not of the trail.
+ * title and id in its metadata, so a task that disappears from the queue can
+ * still be accounted for afterwards. That row is the whole reason this is a
+ * delete of the Task and not of the trail.
  */
 export async function DELETE(
   _req: NextRequest,
@@ -96,15 +102,18 @@ export async function DELETE(
 ) {
   return handle(async () => {
     const ctx = await requireSession();
-    if (!can(ctx.roles, "leads.delete")) {
-      throw new ApiError("FORBIDDEN", "Only an admin can delete a task", 403);
-    }
 
     const task = await prisma.task.findUnique({
       where: { id: params.id },
       include: { enquiry: { select: { guestId: true } } },
     });
     if (!task) throw new ApiError("NOT_FOUND", "Task not found", 404);
+
+    // Read after the lookup, not before it: the rule depends on who created
+    // this task and whether it is still open, so there is no blanket
+    // permission to check up front.
+    const refusal = taskDeleteRefusal(task, { sub: ctx.sub, roles: ctx.roles });
+    if (refusal) throw new ApiError("FORBIDDEN", TASK_DELETE_MESSAGE[refusal], 403);
 
     // Written BEFORE the delete: if the delete fails there is no orphan entry
     // claiming a removal that never happened, and the row does not reference

@@ -1,16 +1,19 @@
 import { z } from "zod";
-import type { Enquiry, Guest, Prisma } from "@prisma/client";
+import type { Enquiry, Guest, Prisma, LeadSource } from "@prisma/client";
 import { prisma } from "./prisma";
 import { logger } from "./logger";
 import { ageFromDob, ageGroup } from "./utils";
-import { mergeLeadTags, slugifyTag, sortTags, isWhatsAppTag } from "./lead-tags";
+import { cardTags, mergeLeadTags, slugifyTag, sortTags, isWhatsAppTag } from "./lead-tags";
+import { sourceWhere } from "./lead-source";
 import { getRnrProgressBatch, getLostRequestPendingBatch, getOpenTasksBatch, hasOpenDeletionApprovalTask } from "./tasks";
 import { PHONE_RE } from "./validation";
 import { STAGES } from "./kanban";
 import { can, canViewLeadStage, type AppRole } from "./rbac";
+import { visibleStagesNow } from "./stage-visibility";
 import type { EnquiryDTO, AssistResultDTO } from "./types";
 import { STATUS_STALE_MINUTES } from "./message-display";
 import { isStayGuestTag } from "./guest-visits";
+import { cardGender } from "./form-person";
 
 /** Guest include that also counts health records, for the lead drawer's banner. */
 export const GUEST_WITH_HEALTH_COUNT = {
@@ -24,11 +27,14 @@ export function toEnquiryDTO(e: EnquiryWithGuest): EnquiryDTO {
     id: e.id,
     stage: e.stage,
     source: e.source,
+    websiteForm: e.websiteForm,
     assignedToSub: e.assignedToSub,
     assignedToName: e.assignedToName,
     isReturningFlag: e.isReturningFlag,
     quotedPriceINR: e.quotedPriceINR,
+    currency: e.currency,
     campaignLabel: e.campaignLabel,
+    linkGroupId: e.linkGroupId,
     intakeNotes: e.intakeNotes,
     // Date-only in meaning (see parseFormDate) — the client renders just the
     // calendar date, never a time.
@@ -52,9 +58,7 @@ export function toEnquiryDTO(e: EnquiryWithGuest): EnquiryDTO {
     // a tag missing here is a tag the board silently matches nothing for.
     // Deliberately only the wa: ones, not every guest tag: the rest are bulk
     // -import and housekeeping labels that would bury the card.
-    tags: sortTags([
-      ...new Set([...mergeLeadTags(e.tags, e.guest, e), ...e.guest.tags.filter(isWhatsAppTag)]),
-    ]),
+    tags: cardTags(e.tags, e.guest, e),
     lastActivityAt: e.lastActivityAt.toISOString(),
     createdAt: e.createdAt.toISOString(),
     rnrProgress: null,
@@ -63,8 +67,9 @@ export function toEnquiryDTO(e: EnquiryWithGuest): EnquiryDTO {
     doctorDecision: e.doctorDecision,
     doctorDecisionAt: e.doctorDecisionAt?.toISOString() ?? null,
     doctorDecisionNote: e.doctorDecisionNote,
+    consultationDoneAt: e.consultationDoneAt?.toISOString() ?? null,
     lostRequestPending: false,
-    openTasks: { count: 0, items: [] },
+    openTasks: { count: 0, items: [], remarkFollowup: false },
     guest: {
       id: e.guest.id,
       fullName: e.guest.fullName,
@@ -111,7 +116,7 @@ export function buildWhere(f: EnquiryFilters): Prisma.EnquiryWhereInput {
   const guest: Prisma.GuestWhereInput = { deletedAt: null };
 
   if (f.stage) where.stage = f.stage as Prisma.EnquiryWhereInput["stage"];
-  if (f.source) where.source = f.source as Prisma.EnquiryWhereInput["source"];
+  if (f.source) Object.assign(where, sourceWhere<LeadSource>(f.source));
   if (f.assignee) where.assignedToSub = f.assignee;
   if (f.gender) guest.gender = f.gender;
   if (f.city) guest.city = { contains: f.city, mode: "insensitive" };
@@ -164,8 +169,10 @@ export function buildWhere(f: EnquiryFilters): Prisma.EnquiryWhereInput {
  * indexed COUNT rather than the 500-row fetch the list route does — it is
  * polled on a timer by every signed-in user.
  */
-function attentionWhere(roles: AppRole[], sub: string): Prisma.EnquiryWhereInput | null {
-  const stages = STAGES.filter((s) => canViewLeadStage(roles, s.id)).map((s) => s.id);
+async function attentionWhere(roles: AppRole[], sub: string): Promise<Prisma.EnquiryWhereInput | null> {
+  // The admin's column matrix, not the code rule — the badge must never
+  // promise a lead the board will not show. See lib/stage-visibility.ts.
+  const stages = await visibleStagesNow(roles);
   if (!stages.length) return null;
 
   const where: Prisma.EnquiryWhereInput = {
@@ -185,7 +192,7 @@ export async function countLeadsNeedingAttention(
   roles: AppRole[],
   sub: string,
 ): Promise<number> {
-  const where = attentionWhere(roles, sub);
+  const where = await attentionWhere(roles, sub);
   if (!where) return 0;
   return prisma.enquiry.count({ where });
 }
@@ -221,21 +228,50 @@ export interface AttentionItemDTO {
     createdAt: string;
     subject: string | null;
   } | null;
-  /** Fallback when no message flagged it: the newest open follow-up. Scheduling
-   *  RNR calls also sets needsAttention, and on production that is most of the
-   *  list — without this those rows would read "needs a look" and say nothing. */
+  /** The lead's next open task, when that is more recent than the message —
+   *  scheduling RNR calls and an Admin's remark both set needsAttention, and
+   *  on production tasks are most of the list, so without this those rows
+   *  would read "needs a look" and say nothing. Exactly one of message/task
+   *  is ever set; see newerOfMessageOrTask. */
   task: { title: string; dueAt: string | null } | null;
+}
+
+/**
+ * Which of the two things on a flagged lead is the one to show: whichever
+ * happened most recently.
+ *
+ * The message used to win outright whenever the guest had ever written in,
+ * with no time bound at all — so a lead flagged by a task showed a WhatsApp
+ * message from last week and said nothing about the task. That was tolerable
+ * while the only task that flagged a lead was an RNR call scheduled seconds
+ * after the guest's message, and stopped being tolerable when a remark from
+ * an Admin started raising one: the row would have shown the guest's old
+ * message instead of the remark it was raised for.
+ *
+ * Returning one or the other rather than both is deliberate — the dropdown
+ * reads `message` to decide which channel tab to open, so a row that is about
+ * a task has to carry no message or it would open the wrong place.
+ */
+export function newerOfMessageOrTask<
+  M extends { createdAt: Date },
+  T extends { createdAt: Date },
+>(message: M | undefined, task: T | undefined): { message: M | null; task: T | null } {
+  if (!message) return { message: null, task: task ?? null };
+  if (!task) return { message, task: null };
+  return task.createdAt > message.createdAt
+    ? { message: null, task }
+    : { message, task: null };
 }
 
 /**
  * The leads behind the notification badge, newest first, so the badge can open
  * into "what needs me" rather than only saying how many.
  *
- * Each item carries the newest INBOUND message on the lead — that is the thing
- * that flipped needsAttention (see the WhatsApp webhook and inbound-mail), so
- * it is both the preview to show and what tells the client which channel tab
- * to open. A lead flagged by something other than a message (a new task) has
- * no message and just opens on the lead.
+ * Each item carries whichever is newer: the newest INBOUND message on the lead
+ * (see the WhatsApp webhook and inbound-mail), which is both the preview to
+ * show and what tells the client which channel tab to open, or the lead's next
+ * open task — a lead flagged by a task rather than a message carries no
+ * message and just opens on the lead.
  */
 export async function listLeadsNeedingAttention(
   roles: AppRole[],
@@ -245,7 +281,7 @@ export async function listLeadsNeedingAttention(
   // Bounded so "Show more" can't be used to page through the whole board one
   // dropdown at a time — past this the board itself is the right surface.
   limit = Math.min(Math.max(limit, 1), 60);
-  const where = attentionWhere(roles, sub);
+  const where = await attentionWhere(roles, sub);
   if (!where) return { items: [], total: 0 };
 
   const [total, rows] = await Promise.all([
@@ -275,20 +311,23 @@ export async function listLeadsNeedingAttention(
   });
   const byGuest = new Map(messages.map((m) => [m.guestId!, m]));
 
-  // Same batched shape for the task fallback.
+  // Same batched shape for the task fallback. createdAt is selected for the
+  // recency comparison below, not for display.
   const tasks = await prisma.task.findMany({
     where: { enquiryId: { in: rows.map((r) => r.id) }, status: "open" },
     orderBy: [{ enquiryId: "asc" }, { dueAt: "asc" }],
     distinct: ["enquiryId"],
-    select: { enquiryId: true, title: true, dueAt: true },
+    select: { enquiryId: true, title: true, dueAt: true, createdAt: true },
   });
   const byEnquiry = new Map(tasks.map((t) => [t.enquiryId, t]));
 
   return {
     total,
     items: rows.map((r) => {
-      const m = byGuest.get(r.guestId);
-      const t = byEnquiry.get(r.id);
+      const { message: m, task: t } = newerOfMessageOrTask(
+        byGuest.get(r.guestId),
+        byEnquiry.get(r.id),
+      );
       return {
         enquiryId: r.id,
         guestName: r.guest.fullName,
@@ -417,7 +456,9 @@ export async function listDistinctActiveLeadTags(): Promise<string[]> {
     select: {
       tags: true,
       source: true,
+      websiteForm: true,
       campaignLabel: true,
+      linkGroupId: true,
       isReturningFlag: true,
       guest: { select: { dateOfBirth: true, isReturning: true, phone: true, tags: true } },
     },
@@ -505,10 +546,16 @@ export async function withCurrentAssigneeName<
 /**
  * The guest re-engaged (inbound WhatsApp/email/call) on a lead that was
  * soft-deleted — revives it instead of leaving it silently hidden or
- * spinning up a duplicate. Moves it back to "contacted" regardless of what
- * stage it was in when deleted, since re-engagement restarts the pipeline
- * conversation. Assignment is left untouched. No-ops if the enquiry isn't
- * actually soft-deleted.
+ * spinning up a duplicate. Moves it to Pipeline regardless of what stage it
+ * was in when deleted, since re-engagement restarts the conversation.
+ * Assignment is left untouched. No-ops if the enquiry isn't actually
+ * soft-deleted.
+ *
+ * This used to land on "contacted", which is no longer a column. A revived
+ * lead has to arrive somewhere staff can see: a stage with no column is a
+ * lead that exists, counts in every total, and appears on no board. Pipeline
+ * is the honest equivalent — somebody just wrote in, so the conversation is
+ * live — rather than New Lead, which claims nobody has spoken to them.
  */
 export async function reviveEnquiryIfDeleted(enquiryId: string): Promise<void> {
   const enquiry = await prisma.enquiry.findUnique({
@@ -519,7 +566,7 @@ export async function reviveEnquiryIfDeleted(enquiryId: string): Promise<void> {
 
   await prisma.enquiry.update({
     where: { id: enquiryId },
-    data: { deletedAt: null, stage: "contacted", lastActivityAt: new Date() },
+    data: { deletedAt: null, stage: "qualified", lastActivityAt: new Date() },
   });
   await prisma.activity.create({
     data: {
@@ -593,7 +640,7 @@ export async function bulkImportGuests(rows: BulkImportRow[], tag?: string): Pro
     const phone = r.phone?.trim() || undefined;
     const email = r.email?.trim() || undefined;
     const city = r.city?.trim() || undefined;
-    const gender = r.gender?.trim() || undefined;
+    const gender = cardGender(r.gender);
 
     if (!firstName) {
       result.errors.push({ row: rowNum, error: "Missing firstName" });
@@ -661,7 +708,7 @@ export async function bulkImportGuests(rows: BulkImportRow[], tag?: string): Pro
           data: {
             email: existing.email ?? email,
             city: existing.city ?? city,
-            gender: existing.gender ?? gender,
+            gender: existing.gender || gender,
             tags: batchTag
               ? Array.from(new Set([...existing.tags, batchTag]))
               : existing.tags,
@@ -716,11 +763,18 @@ export async function findReturningGuest(
   if (or.length === 0) return null;
   return prisma.guest.findFirst({
     where: { ...(opts.includeDeleted ? {} : { deletedAt: null }), OR: or },
-    include: {
-      enquiries: { orderBy: { createdAt: "desc" }, take: 1 },
-      _count: { select: { enquiries: true } },
-    },
+    include: RETURNING_GUEST_INCLUDE,
   });
+}
+
+const RETURNING_GUEST_INCLUDE = {
+  enquiries: { orderBy: { createdAt: "desc" }, take: 1 },
+  _count: { select: { enquiries: true } },
+} satisfies Prisma.GuestInclude;
+
+/** The same shape for a guest the caller has already picked, deleted or not. */
+export function findGuestForEnquiry(id: string) {
+  return prisma.guest.findUniqueOrThrow({ where: { id }, include: RETURNING_GUEST_INCLUDE });
 }
 
 /**

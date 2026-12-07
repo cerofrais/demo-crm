@@ -249,11 +249,11 @@ async function main() {
   console.log("\nRecomputing duplicate flags…");
   const all = await prisma.healthProfile.findMany({
     where: { subjectName: { not: null }, subjectPhone: { not: null } },
-    select: { id: true, subjectName: true, subjectPhone: true },
+    select: { id: true, subjectName: true, subjectPhone: true, complimentary: true },
   });
   const groups = new Map<string, string[]>();
   for (const r of all) {
-    const k = subjectKey(r.subjectName, r.subjectPhone);
+    const k = `${r.complimentary}|${subjectKey(r.subjectName, r.subjectPhone)}`;
     groups.set(k, [...(groups.get(k) ?? []), r.id]);
   }
   const dupIds = [...groups.values()].filter((ids) => ids.length > 1).flat();

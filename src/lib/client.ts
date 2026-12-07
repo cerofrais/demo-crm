@@ -22,7 +22,9 @@ async function handleResponse<T>(res: Response): Promise<T> {
       json?.error ??
       json?.message ??
       `Request failed (${res.status})`;
-    throw new Error(message);
+    // code and status travel with the message, so a screen can tell "someone
+    // else saved first" (STALE) from any other failure.
+    throw Object.assign(new Error(message), { code: code as string | undefined, status: res.status });
   }
 
   // Allow both API styles:

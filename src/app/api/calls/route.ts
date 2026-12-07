@@ -1,14 +1,15 @@
 /**
- * GET /api/calls — paginated call list (admin/manager: all; others: own calls only)
+ * GET /api/calls — paginated call list (admin/manager: all; others: own calls only,
+ * except that calls.recording shows every call on a given guest or lead)
  * Query params: direction, status, cursor (ISO startedAt), guestId, enquiryId,
- * tags (comma-separated lead tags) + tagMatch (any|all)
+ * tags (comma-separated lead tags) + tagMatch (any|all),
+ * from, to (each optional; YYYY-MM-DD means that whole IST day)
  */
 import { NextRequest, NextResponse } from "next/server";
 import { handle, requireSession, ApiError } from "@/lib/api";
 import { can } from "@/lib/rbac";
 import { listCalls, getCallsForGuest, getCallsForEnquiry } from "@/lib/calls";
-import type { CallDirection, CallStatus } from "@prisma/client";
-import { parseTagMatch } from "@/lib/tag-match";
+import { callFilterFromParams } from "@/lib/call-filter-params";
 
 export const runtime = "nodejs";
 
@@ -28,34 +29,27 @@ export async function GET(req: NextRequest) {
     // to the guest/enquiry branches, or RECEPTION can enumerate anyone's calls.
     const keycloakId = ctx.sub;
     const canSeeAll = can(ctx.roles, "reports.allStaff");
+    // On ONE guest or lead, whoever may play any recording sees every call on
+    // it — a Doctor never places these calls, so own-only would leave them with
+    // nothing to play. The full list below stays on reports.allStaff.
+    const canSeeGuestCalls = canSeeAll || can(ctx.roles, "calls.recording");
 
     if (guestId) {
       return NextResponse.json(
-        await getCallsForGuest(guestId, canSeeAll ? undefined : keycloakId),
+        await getCallsForGuest(guestId, canSeeGuestCalls ? undefined : keycloakId),
       );
     }
     if (enquiryId) {
       return NextResponse.json(
-        await getCallsForEnquiry(enquiryId, canSeeAll ? undefined : keycloakId),
+        await getCallsForEnquiry(enquiryId, canSeeGuestCalls ? undefined : keycloakId),
       );
     }
 
-    const unattended = sp.get("unattended") === "true";
-
-    // Full list — only ADMIN/MANAGER see all; others see own. The unattended
-    // (missed, no matching lead) tab is guestId-scoped, not rep-scoped — any
-    // rep with calls.allStaff-gated page access should see the same shared
-    // queue of unclaimed callers, so it skips the own-calls restriction.
+    // Full list. Which calls a person may see, and every filter, are decided in
+    // callFilterFromParams — the same place the chart's totals read them.
     const items = await listCalls({
-      direction: sp.get("direction") as CallDirection | null ?? undefined,
-      status: sp.get("status") as CallStatus | null ?? undefined,
-      repKeycloakId: unattended ? undefined : canSeeAll ? (sp.get("repId") ?? undefined) : keycloakId,
-      dateFrom: sp.get("from") ? new Date(sp.get("from")!) : undefined,
-      dateTo: sp.get("to") ? new Date(sp.get("to")!) : undefined,
+      ...callFilterFromParams(sp, { canSeeAll, keycloakId }),
       cursor: sp.get("cursor") ?? undefined,
-      unattendedOnly: unattended,
-      tags: sp.get("tags")?.split(",").map((t) => t.trim()).filter(Boolean).slice(0, 30),
-      tagMatch: parseTagMatch(sp.get("tagMatch"), "any"),
     });
 
     return NextResponse.json(items);

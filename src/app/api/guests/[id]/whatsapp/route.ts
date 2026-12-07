@@ -1,11 +1,14 @@
 import { NextRequest } from "next/server";
 import { handle, ok, requireSession, ApiError } from "@/lib/api";
-import { can, canUseWhatsAppIntegration } from "@/lib/rbac";
+import { can, canUseWhatsAppIntegration, isAdmin } from "@/lib/rbac";
 import { prisma } from "@/lib/prisma";
 import { toMessageDTO, resolveReplyTargets } from "@/lib/messages";
 import { getLineIndex } from "@/lib/whatsapp-lines";
 import { resolveMyWhatsAppNumberId } from "@/lib/whatsapp";
 import { allowedWhatsAppNumbersFor, isNumberAllowed } from "@/lib/whatsapp-number-access";
+import { isOnWhatsApp } from "@/lib/whatsapp-presence";
+import { lastInboundLine } from "@/lib/whatsapp-reply-line";
+import { WHATSAPP_META_TEMPLATES, canUseFeature } from "@/lib/role-access";
 
 export const dynamic = "force-dynamic";
 
@@ -91,13 +94,38 @@ export async function GET(
     // suggested, established and "mine" defaults can never point at a line
     // the send route would refuse.
     const allowed = await allowedWhatsAppNumbersFor(ctx.sub);
+
+    // The line this guest last WROTE to. A conversation that arrived on the
+    // official number is answered on it and nowhere else — decided here and
+    // enforced again by the send route. See lib/whatsapp-reply-line.ts.
+    const mustUse = await lastInboundLine(guest.id);
+    const lockedLine = mustUse?.integration === "cloud_api" ? mustUse : null;
+
+    // Staff and Front Office may answer the official line, but only once the
+    // guest has actually written to it — messaging.cloudApi is what reserves
+    // OPENING a conversation there for senior staff, and a thread somebody
+    // else started outbound that the guest has never answered is still an
+    // opening. Mirrors isReplyOnGuestsOwnLine, which refuses the send.
+    const mayUseLockedLine =
+      !lockedLine || canUseWhatsAppIntegration(ctx.roles, "cloud_api") || lockedLine.guestWrote;
+
     const numbers = allNumbers
       .filter((n) => n.status === "connected" && n.shared)
       .filter((n) => isNumberAllowed(allowed, n.phoneNumber))
       // The official Cloud API number is senior-staff only — see
       // canUseWhatsAppIntegration. Filtered out of the picker entirely rather
       // than shown-and-refused, so a rep never composes into a dead end.
-      .filter((n) => canUseWhatsAppIntegration(ctx.roles, n.integration))
+      //
+      // EXCEPT when it is the line this guest wrote to. Hiding it there was
+      // the bug: the composer's lock disengaged because the line was not
+      // selectable, and handed the rep an ordinary picker offering a
+      // different number — which is how an enquiry that came in on 61 was
+      // answered from 60.
+      .filter(
+        (n) =>
+          canUseWhatsAppIntegration(ctx.roles, n.integration) ||
+          (lockedLine !== null && mayUseLockedLine && n.phoneNumber === lockedLine.phoneNumber),
+      )
       .sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || a.label.localeCompare(b.label))
       // `integration` rides along because the composer behaves differently on
       // a Cloud API line: Meta only accepts an approved template there once a
@@ -177,13 +205,22 @@ export async function GET(
     // first) but above the org-wide default — a rep whose own phone is a
     // connected number shouldn't see someone else's line preselected on a
     // guest they haven't messaged before.
-    const myNumberId = await resolveMyWhatsAppNumberId(ctx.sub);
+    // Asked alongside, not before: the thread must render whatever the
+    // answer is, and a slow gateway must not hold the conversation up.
+    const [myNumberId, guestOnWhatsApp] = await Promise.all([
+      resolveMyWhatsAppNumberId(ctx.sub),
+      isOnWhatsApp(guest.phone),
+    ]);
 
     return ok({
       items, // newest-first
       nextCursor,
       guestPhone: guest.phone,
-      canSend: can(ctx.roles, "messaging.send") && Boolean(guest.phone) && numbers.length > 0,
+      canSend:
+        can(ctx.roles, "messaging.send") &&
+        Boolean(guest.phone) &&
+        numbers.length > 0 &&
+        mayUseLockedLine,
       numberOptions: numbers,
       // Each line's color slot, org-wide: every number that has ever sent,
       // in a fixed order, so a line is the same color in every thread and no
@@ -196,6 +233,37 @@ export async function GET(
       // assigned a connected line" is a different problem from "no line is
       // connected at all", and only an admin can fix the first.
       restrictedToNumbers: allowed !== null,
+      // Set only when the guest wrote to the official number: the composer
+      // must offer this line and nothing else. Anchored on what the GUEST
+      // did, not on our own last message — one reply from the wrong number
+      // would otherwise make that number the "established" one and quietly
+      // ratify the mistake.
+      // Whether to offer Meta's template button. Hidden rather than
+      // shown-and-refused: a button that always answers "you cannot view
+      // message templates" is worse than no button.
+      canUseMetaTemplates: await canUseFeature(ctx.roles, WHATSAPP_META_TEMPLATES),
+      replyLine: lockedLine
+        ? {
+            numberId: lockedLine.numberId,
+            phoneNumber: lockedLine.phoneNumber,
+            label: lockedLine.label,
+            // Whether the picker is HIDDEN for this person, as opposed to
+            // merely defaulted. An admin still opens on the guest's own
+            // line — that is nearly always the right one — but may move the
+            // conversation deliberately; see replyLineProblem, which the
+            // send route exempts them from too. Sent per-caller rather than
+            // read from the session in the component, so the page and the
+            // route cannot disagree about who is locked.
+            locked: !isAdmin(ctx.roles),
+            // False = the lock points at a line this person may not open. The
+            // composer hides itself and says why, rather than offering one of
+            // the other numbers that the send route would then refuse.
+            canSend: mayUseLockedLine,
+          }
+        : null,
+      // true / false / null = could not check. Only ever advisory — see
+      // lib/whatsapp-presence.ts for why a failed check is never "false".
+      guestOnWhatsApp,
     });
   });
 }

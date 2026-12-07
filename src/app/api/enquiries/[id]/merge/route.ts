@@ -17,6 +17,7 @@ import { ApiError, handle, ok, requireSession } from "@/lib/api";
 import { canMutateLeads, canWorkLeadStage } from "@/lib/rbac";
 import { prisma } from "@/lib/prisma";
 import { mergeLeads, previewLeadMerge } from "@/lib/lead-merge";
+import { canWorkStageNow } from "@/lib/stage-visibility";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -29,7 +30,7 @@ async function assertCanMerge(roles: Parameters<typeof canMutateLeads>[0], ids: 
   const leads = await prisma.enquiry.findMany({ where: { id: { in: ids } }, select: { id: true, stage: true } });
   if (leads.length !== ids.length) throw new ApiError("NOT_FOUND", "Lead not found", 404);
   for (const lead of leads) {
-    if (!canWorkLeadStage(roles, lead.stage)) {
+    if (!(await canWorkStageNow(roles, lead.stage, canWorkLeadStage(roles, lead.stage)))) {
       throw new ApiError("FORBIDDEN", "One of those leads is at a stage you cannot work.", 403);
     }
   }

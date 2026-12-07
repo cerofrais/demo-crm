@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
+import Link from "next/link";
+import { useRouter , useSearchParams } from "next/navigation";
 import {
   Search,
   RefreshCw,
@@ -1470,7 +1471,8 @@ function DeleteGuestDialog({
             <p className="font-medium text-destructive">Hard delete — permanent</p>
             <p className="mt-0.5 text-xs text-muted-foreground">
               Permanently deletes the guest along with every enquiry, note, task, call, WhatsApp
-              and email conversation, and document. Cannot be undone.
+              and email conversation, document, pre-arrival record and clinical form. Cannot be
+              undone.
             </p>
           </div>
         </div>
@@ -1759,7 +1761,8 @@ function BulkDeleteGuestsDialog({
             <p className="font-medium text-destructive">Hard delete — permanent</p>
             <p className="mt-0.5 text-xs text-muted-foreground">
               Permanently deletes every one of them along with their enquiries, notes, tasks,
-              calls, WhatsApp and email conversations, and documents. Cannot be undone.
+              calls, WhatsApp and email conversations, documents, pre-arrival records and clinical
+              forms. Cannot be undone.
             </p>
           </div>
         </div>
@@ -1797,6 +1800,10 @@ function BulkDeleteGuestsDialog({
   );
 }
 
+/** Health Records, opened on this guest's record: the pre-arrival one, or the
+ *  complimentary one when that is all they have. */
+const healthRecordHref = (guestId: string) => `/health?guest=${encodeURIComponent(guestId)}`;
+
 // ---------------------------------------------------------------------------
 // Main component
 // ---------------------------------------------------------------------------
@@ -1812,6 +1819,7 @@ export function GuestSearch({
   canEditGuest = false,
   canViewLeads = false,
   canViewDeletedLeads = false,
+  canOpenLeads = false,
 }: {
   canViewHealth: boolean;
   canDelete?: boolean;
@@ -1824,8 +1832,12 @@ export function GuestSearch({
   canEditGuest?: boolean;
   canViewLeads?: boolean;
   canViewDeletedLeads?: boolean;
+  /** May open a lead for a guest who has none, from their latest email. */
+  canOpenLeads?: boolean;
 }) {
-  const [q, setQ] = useState("");
+  // Seeded from ?q= so other screens can link to one guest.
+  const searchParams = useSearchParams();
+  const [q, setQ] = useState(() => searchParams.get("q") ?? "");
   // Seeds the search box from ?q= (e.g. the incoming-call banner's "View
   // guest" link) — read directly off the URL rather than useSearchParams()
   // so this doesn't force a Suspense boundary on an otherwise fully
@@ -1867,6 +1879,9 @@ export function GuestSearch({
   const [tagVocab, setTagVocab] = useState<string[]>([]);
   const [tagOptions, setTagOptions] = useState<string[]>([]);
   const [leadNotice, setLeadNotice] = useState<string | null>(null);
+  // The guest the notice is about, when it is "no lead" — offers the one-click fix.
+  const [noLeadGuest, setNoLeadGuest] = useState<GuestRow | null>(null);
+  const [openingLead, setOpeningLead] = useState(false);
   const [exporting, setExporting] = useState(false);
   const debounce = useRef<ReturnType<typeof setTimeout>>();
   const router = useRouter();
@@ -1878,8 +1893,10 @@ export function GuestSearch({
   // can't open says why rather than doing nothing.
   function openLead(g: GuestRow) {
     setLeadNotice(null);
+    setNoLeadGuest(null);
     if (!g.latestLeadId) {
       setLeadNotice(`${g.fullName} has no lead — they're in the guest directory only.`);
+      setNoLeadGuest(g);
       return;
     }
     if (!g.latestLeadDeleted) {
@@ -1897,6 +1914,22 @@ export function GuestSearch({
       return;
     }
     router.push(`/deleted?lead=${g.latestLeadId}`);
+  }
+
+  // Opens a lead from the guest's latest email (a screening form if they sent one),
+  // then goes straight to it. Idempotent on the server.
+  async function createLeadFor(g: GuestRow) {
+    setOpeningLead(true);
+    try {
+      const r = await api.post<{ enquiryId: string }>(`/api/guests/${g.id}/lead-from-email`, {});
+      setNoLeadGuest(null);
+      setLeadNotice(null);
+      router.push(`/leads?lead=${r.enquiryId}`);
+    } catch (e) {
+      setLeadNotice(e instanceof Error ? e.message : "Could not open a lead for this guest");
+    } finally {
+      setOpeningLead(false);
+    }
   }
 
   const refreshTagVocab = useCallback(() => {
@@ -2375,9 +2408,23 @@ export function GuestSearch({
       <div className="p-4 md:p-6">
         {leadNotice && (
           <div className="mb-3 flex items-start gap-2 rounded-lg border border-border bg-secondary/60 px-3 py-2 text-xs text-muted-foreground">
-            <span className="flex-1">{leadNotice}</span>
+            <span className="flex-1">
+              {leadNotice}
+              {noLeadGuest && canOpenLeads && (
+                <button
+                  onClick={() => createLeadFor(noLeadGuest)}
+                  disabled={openingLead}
+                  className="ml-2 rounded border border-border bg-background px-2 py-0.5 font-medium text-foreground hover:bg-secondary disabled:opacity-60"
+                >
+                  {openingLead ? "Opening…" : "Create lead from their latest email"}
+                </button>
+              )}
+            </span>
             <button
-              onClick={() => setLeadNotice(null)}
+              onClick={() => {
+                setLeadNotice(null);
+                setNoLeadGuest(null);
+              }}
               className="shrink-0 rounded p-0.5 hover:bg-secondary hover:text-foreground"
               title="Dismiss"
             >
@@ -2451,9 +2498,15 @@ export function GuestSearch({
                       <td className="whitespace-nowrap px-3 py-2.5 text-muted-foreground">
                         {g.enquiryCount}
                         {canViewHealth && g.hasHealthProfile && (
-                          <span className="ml-1.5 inline-flex items-center gap-0.5 text-brand-600" title="Health record on file">
+                          <Link
+                            href={healthRecordHref(g.id)}
+                            onClick={(e) => e.stopPropagation()}
+                            title="Open the health record"
+                            aria-label={`Open the health record of ${g.fullName}`}
+                            className="ml-1.5 inline-flex items-center rounded p-1 align-middle text-brand-600 hover:bg-brand-100"
+                          >
                             <HeartPulse className="h-3 w-3" />
-                          </span>
+                          </Link>
                         )}
                       </td>
                       <td className="min-w-[10rem] px-3 py-2.5">
@@ -2608,9 +2661,14 @@ export function GuestSearch({
                       {g.ageGroup && g.ageGroup !== "—" && <span>· {g.ageGroup}</span>}
                       <span>· {g.enquiryCount} enquir{g.enquiryCount === 1 ? "y" : "ies"}</span>
                       {canViewHealth && g.hasHealthProfile && (
-                        <span className="inline-flex items-center gap-0.5 text-brand-600">
-                          <HeartPulse className="h-3 w-3" /> health on file
-                        </span>
+                        <Link
+                          href={healthRecordHref(g.id)}
+                          onClick={(e) => e.stopPropagation()}
+                          title="Open the health record"
+                          className="-my-1 inline-flex items-center gap-0.5 rounded py-1 font-medium text-brand-600 underline underline-offset-2 hover:text-brand-800"
+                        >
+                          <HeartPulse className="h-3 w-3" /> health record
+                        </Link>
                       )}
                     </div>
                     <GuestTagsEditor

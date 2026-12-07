@@ -16,10 +16,25 @@ const nextConfig = {
   // and keeps the mail libs as real runtime deps (not bundled) on the server.
   experimental: {
     instrumentationHook: true,
+    // The clinical-form PDF routes read the blank forms and the fonts with fs.
+    // Say so explicitly, or a standalone build may ship without them.
+    outputFileTracingIncludes: {
+      "/api/clinical-forms/**": [
+        "./src/lib/clinical-forms/templates/*.pdf",
+        "./src/lib/clinical-forms/fonts/*",
+      ],
+    },
+    // Seeing a path built at run time, the tracer also sweeps up the folder's
+    // tests and sample data; the server runs compiled code, not these.
+    outputFileTracingExcludes: {
+      "/api/clinical-forms/**": ["./src/lib/clinical-forms/*.ts"],
+    },
     // pino/pino-pretty spawn a worker thread (thread-stream); bundling them
     // breaks worker-module resolution under `next dev` (the transport worker
     // 500s the server). Keep them external so they load from node_modules.
     serverComponentsExternalPackages: [
+      // a prebuilt bundle of its own; run it as published
+      "@pdf-lib/fontkit",
       "imapflow",
       "mailparser",
       "nodemailer",

@@ -10,6 +10,7 @@ import {
 } from "@/lib/rbac";
 import { prisma } from "@/lib/prisma";
 import { applyStageTransition } from "@/lib/stage-transition";
+import { assertDoctorAllowsMove } from "@/lib/consultation-gate-server";
 import { GUEST_WITH_HEALTH_COUNT, toEnquiryDTO, withCurrentAssigneeName } from "@/lib/enquiries";
 import { affectsVisited, refreshGuestVisited } from "@/lib/guest-visits";
 import { updateEnquirySchema } from "@/lib/validation";
@@ -24,8 +25,12 @@ import { reassignTasksForEnquiry, withRnrProgress, withLostRequestPending, withO
 import { logger } from "@/lib/logger";
 import { deleteObject } from "@/lib/storage";
 import { Prisma } from "@prisma/client";
-import type { EnquiryStage } from "@prisma/client";
-import { guestResetAfterHardDelete } from "@/lib/hard-delete-guest";
+import type { EnquiryStage, LeadSource } from "@prisma/client";
+import { guestResetAfterHardDelete, LEAD_DELETION_RECORDS } from "@/lib/hard-delete-guest";
+import { NOT_A_CLINICAL_ATTACHMENT } from "@/lib/clinical-forms/ownership";
+import { canViewStageNow, canWorkStageNow } from "@/lib/stage-visibility";
+import { currencySymbol } from "@/lib/currency";
+import { leadSourceKey, leadSourceLabel, parseSourceKey } from "@/lib/lead-source";
 
 export const dynamic = "force-dynamic";
 
@@ -54,7 +59,7 @@ export async function GET(
         enquiry.assignedToSub === ctx.sub || enquiry.assignedToSub === null;
       if (!ownedOrUnassigned) throw new ApiError("FORBIDDEN", "Cannot view this lead", 403);
     }
-    if (!canViewLeadStage(ctx.roles, enquiry.stage)) {
+    if (!(await canViewStageNow(ctx.roles, enquiry.stage))) {
       throw new ApiError("FORBIDDEN", "Cannot view this lead", 403);
     }
 
@@ -78,7 +83,11 @@ export async function PATCH(
     // the same stage-visibility rule as everything else. Reassigning the
     // owner is a separate, more sensitive action — stays leads.manage-only
     // below.
-    const allowed = canMutateLeads(ctx.roles) && canWorkLeadStage(ctx.roles, current.stage);
+    const allowed = await canWorkStageNow(
+      ctx.roles,
+      current.stage,
+      canMutateLeads(ctx.roles) && canWorkLeadStage(ctx.roles, current.stage),
+    );
     if (!allowed) throw new ApiError("FORBIDDEN", "Cannot edit this lead", 403);
 
     const input = updateEnquirySchema.parse(await req.json());
@@ -97,6 +106,8 @@ export async function PATCH(
       throw new ApiError("FORBIDDEN", "Only Admin can move a lead to Staff", 403);
     }
 
+    if (input.stage !== undefined) await assertDoctorAllowsMove(current, input.stage as EnquiryStage);
+
     // Booking Confirmed (or straight to Converted) is the Sales -> Reception
     // handoff point: auto-unassign here too (edit-form stage change), same as
     // the kanban drag route — takes precedence over any explicit assignedToSub
@@ -109,13 +120,31 @@ export async function PATCH(
     // the board. Listing it in both places put the move in the timeline twice
     // and left the Activity Log's stage filter unable to find it in either.
     const changes: string[] = [];
+    // The currency rides along with the amount in the audit line: "98000 ->
+    // 1200" is alarming until you know the second one is dollars.
+    const wasCurrency = currencySymbol(current.currency);
+    const nowCurrency = currencySymbol(input.currency ?? current.currency);
     if (input.quotedPriceINR !== undefined && input.quotedPriceINR !== current.quotedPriceINR) {
       changes.push(
-        `Quoted price: ${current.quotedPriceINR ?? "-"} -> ${input.quotedPriceINR ?? "-"}`,
+        `Quoted price: ${current.quotedPriceINR == null ? "-" : `${wasCurrency}${current.quotedPriceINR}`}` +
+          ` -> ${input.quotedPriceINR == null ? "-" : `${nowCurrency}${input.quotedPriceINR}`}`,
       );
     }
-    if (input.intakeNotes !== undefined && input.intakeNotes !== current.intakeNotes) {
+    if (input.currency !== undefined && input.currency !== current.currency) {
+      changes.push(`Currency: ${current.currency} -> ${input.currency}`);
+    }
+    // The drawer sends "" for a lead with no notes, which is stored as null.
+    if (input.intakeNotes !== undefined && (input.intakeNotes || null) !== (current.intakeNotes || null)) {
       changes.push("Notes updated");
+    }
+    // An unchanged key is left alone, so a source that can't be picked
+    // (google_sheets) survives a save of the other fields.
+    const newSource =
+      input.sourceKey !== undefined && input.sourceKey !== leadSourceKey(current)
+        ? parseSourceKey(input.sourceKey)
+        : null;
+    if (newSource) {
+      changes.push(`Source: ${leadSourceLabel(current)} -> ${leadSourceLabel(newSource)}`);
     }
 
     // Booking detail is diffed separately from `changes` above: it gets its
@@ -137,7 +166,14 @@ export async function PATCH(
       pricePerDayINR: input.pricePerDayINR,
       roomCategory: input.roomCategory,
     };
-    const bookingChanges = formatBookingChanges(bookingBefore, bookingPatch);
+    // Diffed in the currency the lead will have AFTER this save — a rate
+    // changed in the same request that switched the currency reads wrong in
+    // the old one.
+    const bookingChanges = formatBookingChanges(
+      bookingBefore,
+      bookingPatch,
+      input.currency ?? current.currency,
+    );
     const isReassignment =
       !enteringPostBooking &&
       input.assignedToSub !== undefined && input.assignedToSub !== current.assignedToSub;
@@ -214,6 +250,9 @@ export async function PATCH(
         // "Unassigned" Activity + 200 were still written — audit log vs DB drift.
         // Only skip fields that are truly absent; preserve explicit null.
         quotedPriceINR: input.quotedPriceINR === undefined ? undefined : input.quotedPriceINR,
+        currency: input.currency === undefined ? undefined : input.currency,
+        source: newSource ? (newSource.source as LeadSource) : undefined,
+        websiteForm: newSource ? newSource.websiteForm : undefined,
         assignedToSub: enteringPostBooking
           ? null
           : input.assignedToSub === undefined ? undefined : input.assignedToSub,
@@ -314,7 +353,7 @@ export async function PATCH(
               roomCount: updated.roomCount,
               pricePerDayINR: updated.pricePerDayINR,
               roomCategory: updated.roomCategory,
-            }),
+            }, updated.currency),
           },
         },
       });
@@ -366,6 +405,8 @@ export async function PATCH(
         to: input.stage as EnquiryStage,
         assignedToSub: updated.assignedToSub,
         referralCodeId: current.referralCodeId,
+        // Linked leads travel together — see lib/stage-transition.
+        linkGroupId: current.linkGroupId,
         actor: { sub: ctx.sub, role: ctx.roles[0] ?? "STAFF", name: ctx.name },
       });
     }
@@ -384,12 +425,15 @@ export async function PATCH(
 // hard: wipes the guest's engagement history — Messages (WhatsApp/email),
 //   Calls, Documents (+ their storage objects), the Activity audit log, and
 //   AiDecisions — then removes the Enquiry row. Notes/Tasks cascade-delete
-//   with it (schema-enforced). Only the Guest row itself (name/phone/email/
-//   consent/etc.) survives, so re-contacting on the same number starts a
+//   with it (schema-enforced). The Guest row itself (name/phone/email/
+//   consent/etc.) survives, with the medical record on it (pre-arrival
+//   records, clinical forms and their attached files), so re-contacting on the same number starts a
 //   genuinely clean new lead instead of resurfacing old WhatsApp/call history.
 //   That includes the state on the Guest row DERIVED from the history — its
 //   tags (the WhatsApp line tags above all), returning-guest flag and AI
 //   insight — see lib/hard-delete-guest.ts. A block survives.
+//   One activity row is written saying who did it and how much went, and
+//   earlier records of that kind survive the wipe.
 //   Irreversible. NOTE: scoped to the whole guest, not just this enquiry — if
 //   the guest has another still-open enquiry, its history is wiped too.
 export async function DELETE(
@@ -401,7 +445,10 @@ export async function DELETE(
     const mode = req.nextUrl.searchParams.get("mode") === "hard" ? "hard" : "soft";
     const current = await prisma.enquiry.findUnique({
       where: { id: params.id },
-      include: { guest: { select: { fullName: true, isBlocked: true } } },
+      include: {
+        guest: { select: { fullName: true, isBlocked: true } },
+        _count: { select: { notes: true, tasks: true } },
+      },
     });
     if (!current || (mode === "soft" && current.deletedAt)) {
       throw new ApiError("NOT_FOUND", "Enquiry not found", 404);
@@ -409,10 +456,21 @@ export async function DELETE(
 
     if (mode === "hard") {
       const guestId = current.guestId;
+      // The Guest row survives this, and so does their medical record —
+      // pre-arrival records, clinical forms and the files on those forms.
+      const wipedDocuments = { guestId, ...NOT_A_CLINICAL_ATTACHMENT };
       const docs = await prisma.document.findMany({
-        where: { guestId },
+        where: wipedDocuments,
         select: { storageKey: true },
       });
+      const wipedActivities = { guestId, actionType: { notIn: LEAD_DELETION_RECORDS } };
+      const [messages, calls, recordings, activities, aiDecisions] = await Promise.all([
+        prisma.message.count({ where: { guestId } }),
+        prisma.call.count({ where: { guestId } }),
+        prisma.call.count({ where: { guestId, recordingUrl: { not: null } } }),
+        prisma.activity.count({ where: wipedActivities }),
+        prisma.aiDecision.count({ where: { guestId } }),
+      ]);
 
       // Delete order respects FK restrict: AiDecision before Call (callId),
       // Message before Document (attachmentDocumentId).
@@ -420,12 +478,41 @@ export async function DELETE(
         prisma.aiDecision.deleteMany({ where: { guestId } }),
         prisma.message.deleteMany({ where: { guestId } }),
         prisma.call.deleteMany({ where: { guestId } }),
-        prisma.document.deleteMany({ where: { guestId } }),
-        prisma.activity.deleteMany({ where: { guestId } }),
+        prisma.document.deleteMany({ where: wipedDocuments }),
+        prisma.activity.deleteMany({ where: wipedActivities }),
         prisma.enquiry.delete({ where: { id: params.id } }),
         prisma.guest.update({
           where: { id: guestId },
           data: guestResetAfterHardDelete({ isBlocked: current.guest.isBlocked }),
+        }),
+        // In the same transaction, so nothing is destroyed without a record.
+        // No enquiryId: the lead it names is gone.
+        prisma.activity.create({
+          data: {
+            guestId,
+            actorSub: ctx.sub,
+            actorRole: ctx.roles[0] ?? "STAFF",
+            actorName: ctx.name,
+            actionType: "lead_hard_deleted",
+            metadata: {
+              deletedEnquiryId: params.id,
+              stage: current.stage,
+              source: current.source,
+              campaignLabel: current.campaignLabel,
+              softDeletedAt: current.deletedAt?.toISOString() ?? null,
+              // Guest-wide, except notes and tasks, which go with this ticket.
+              destroyed: {
+                messages,
+                calls,
+                recordings,
+                documents: docs.length,
+                activities,
+                aiDecisions,
+                notes: current._count.notes,
+                tasks: current._count.tasks,
+              },
+            },
+          },
         }),
       ]);
       // "Has stayed with us" now depends only on whatever leads remain.

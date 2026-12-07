@@ -48,6 +48,8 @@ export interface DemoGuest {
   aiNextProgram: string | null;
   createdAt: string;
   updatedAt: string;
+  /** Issued when the guest first arrives (lib/uhid.ts). */
+  uhid?: string | null;
 }
 
 export interface DemoEnquiry {
@@ -98,6 +100,8 @@ export interface DemoEnquiry {
   lastActivityAt: string;
   createdAt: string;
   updatedAt: string;
+  /** Other leads this one is linked to, both ways (lib/enquiry-links). */
+  linkedEnquiryIds?: string[];
 }
 
 export interface DemoNote {

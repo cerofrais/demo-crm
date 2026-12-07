@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useRef, useState } from "react";
-import { ArrowLeftRight, Check } from "lucide-react";
+import { ArrowLeftRight, Check, Lock } from "lucide-react";
 import { STAGES, type StageDef } from "@/lib/kanban";
 import { ScrollableTabs, Sheet, type TabItem } from "@/components/ui";
 import { LeadCard } from "./lead-card";
@@ -20,6 +20,7 @@ export function KanbanMobile({
   onMove,
   onSelect,
   stages = STAGES,
+  lockedStages,
   canDrag = true,
 }: {
   enquiries: EnquiryDTO[];
@@ -27,6 +28,9 @@ export function KanbanMobile({
   onSelect: (e: EnquiryDTO) => void;
   /** Stage tabs to render — defaults to the full pipeline. */
   stages?: StageDef[];
+  /** Of those, the ones whose leads this role may not see — the tab is still
+   *  there, the leads behind it are not. See lib/stage-visibility.ts. */
+  lockedStages?: EnquiryStage[];
   /** False hides the "Move" button — a read-only Viewer. */
   canDrag?: boolean;
 }) {
@@ -59,12 +63,16 @@ export function KanbanMobile({
     return map;
   }, [enquiries, stages]);
 
+  const locked = useMemo(() => new Set(lockedStages ?? []), [lockedStages]);
+  // No count on a locked tab: how many leads sit in a column is itself
+  // something the column is hiding.
   const tabs: TabItem[] = stages.map((s) => ({
     key: s.id,
-    label: `${s.label} (${grouped.get(s.id)?.length ?? 0})`,
+    label: locked.has(s.id) ? `${s.label} 🔒` : `${s.label} (${grouped.get(s.id)?.length ?? 0})`,
   }));
 
-  const items = grouped.get(activeStage) ?? [];
+  const activeLocked = locked.has(activeStage);
+  const items = activeLocked ? [] : grouped.get(activeStage) ?? [];
 
   return (
     <div className="flex h-full flex-col">
@@ -97,10 +105,20 @@ export function KanbanMobile({
             )}
           </div>
         ))}
-        {items.length === 0 && (
-          <p className="px-1 py-10 text-center text-sm text-muted-foreground">
-            No leads in this stage.
-          </p>
+        {activeLocked ? (
+          <div className="flex flex-col items-center gap-1.5 px-3 py-12 text-center">
+            <Lock className="h-5 w-5 text-muted-foreground/40" />
+            <p className="text-sm font-medium text-muted-foreground">Hidden for your role</p>
+            <p className="text-xs text-muted-foreground/70">
+              An admin controls this on the Permissions page.
+            </p>
+          </div>
+        ) : (
+          items.length === 0 && (
+            <p className="px-1 py-10 text-center text-sm text-muted-foreground">
+              No leads in this stage.
+            </p>
+          )
         )}
       </div>
 
@@ -112,7 +130,7 @@ export function KanbanMobile({
         title="Move to stage"
       >
         <div className="p-2">
-          {stages.map((s) => {
+          {stages.filter((s) => !locked.has(s.id)).map((s) => {
             const current = s.id === moveTarget?.stage;
             return (
               <button

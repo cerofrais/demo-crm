@@ -1,0 +1,11 @@
+[Unit]
+Description=Trē CRM box monitor (mails ceo@trewellness.in on GPU / load / service problems)
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+User=zotac
+Group=zotac
+SupplementaryGroups=docker adm
+ExecStart=/usr/bin/python3 /home/zotac/Desktop/gitrepo/tre-crm-tool/infra/monitor/zotac_monitor.py
+Nice=10

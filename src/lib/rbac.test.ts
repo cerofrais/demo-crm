@@ -568,3 +568,12 @@ describe("Broadcast Status is Admin/Manager only (plus read-only Viewer)", () =>
     }
   });
 });
+
+describe("doctors and call recordings", () => {
+  it("lets both doctor roles play recordings without opening staff-wide reports", () => {
+    for (const role of ["DOCTOR", "DOCTORADMIN"] as const) {
+      expect(can([role], "calls.recording")).toBe(true);
+      expect(can([role], "reports.allStaff")).toBe(false);
+    }
+  });
+});

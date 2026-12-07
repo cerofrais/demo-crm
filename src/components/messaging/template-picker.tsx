@@ -29,6 +29,7 @@ export function TemplatePicker({
   onSelect,
   openUpward = false,
   align = "right",
+  title = "Insert a template",
 }: {
   channel: MessageTemplateChannel;
   onSelect: (t: MessageTemplateDTO) => void;
@@ -37,6 +38,10 @@ export function TemplatePicker({
    *  rightward (use when the button sits near the left of a wide row, e.g.
    *  a compose bar, so the popover doesn't run off the panel's left edge). */
   align?: "left" | "right";
+  /** The button's tooltip — worth overriding wherever the caveats differ.
+   *  The ICON never changes: this picker is the CRM's own templates on every
+   *  surface, and Meta's are the clipboard beside it. */
+  title?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [templates, setTemplates] = useState<MessageTemplateDTO[] | null>(null);
@@ -90,7 +95,7 @@ export function TemplatePicker({
 
   return (
     <div ref={rootRef} className="relative">
-      <Button type="button" variant="outline" size="icon" onClick={openPicker} title="Insert a template">
+      <Button type="button" variant="outline" size="icon" onClick={openPicker} title={title}>
         <LayoutTemplate className="h-4 w-4" />
       </Button>
 

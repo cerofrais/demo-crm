@@ -129,6 +129,8 @@ export interface FieldDef {
 export interface SectionDef {
   title: string;
   fields: FieldDef[];
+  /** Written by the doctor, so it stays editable on a record received by email. */
+  carePlan?: boolean;
 }
 
 export const HEALTH_SECTIONS: SectionDef[] = [
@@ -187,9 +189,49 @@ export const HEALTH_SECTIONS: SectionDef[] = [
   },
   {
     title: "Care plan (doctor)",
+    carePlan: true,
     fields: [
       { key: "dietNotes", label: "Diet notes (curated by dietician)", type: "textarea" },
       { key: "doctorNotes", label: "Doctor notes", type: "textarea" },
     ],
   },
 ];
+
+/** The two lists of health records on the Health Records page: those from the
+ *  pre-booking screening form (or typed in), and those from the complimentary
+ *  doctor consultation form. */
+export type RecordsSection = "pre-arrival" | "complimentary";
+
+/**
+ * A pre-arrival record that came by email is frozen: it is what the guest sent,
+ * and only the doctor's care plan is written on it. Records typed into the CRM,
+ * and complimentary consultation records, can be edited throughout.
+ */
+export function isFrozenRecord(record: { complimentary: boolean; sourceMessageId: string | null }): boolean {
+  return !record.complimentary && record.sourceMessageId !== null;
+}
+
+const CARE_PLAN_KEYS = new Set(
+  HEALTH_SECTIONS.filter((s) => s.carePlan).flatMap((s) => s.fields.map((f) => f.key)),
+);
+
+/** The care plan fields of a record, and nothing else of it. */
+export function carePlanOf(record: HealthRecord): Partial<HealthRecord> {
+  return Object.fromEntries([...CARE_PLAN_KEYS].map((k) => [k, record[k]]));
+}
+
+/** Fields outside the care plan that differ between two parsed records. */
+export function changedOutsideCarePlan(before: HealthRecord, after: HealthRecord): (keyof HealthRecord)[] {
+  return (Object.keys(before) as (keyof HealthRecord)[]).filter(
+    (k) => !CARE_PLAN_KEYS.has(k) && JSON.stringify(before[k]) !== JSON.stringify(after[k]),
+  );
+}
+
+/** The email a frozen record came from, as the screen shows it. */
+export interface FormEmail {
+  subject: string | null;
+  receivedAt: string;
+  text: string;
+  /** The answers about the person that are not fields of the health record. */
+  details: { label: string; value: string }[];
+}

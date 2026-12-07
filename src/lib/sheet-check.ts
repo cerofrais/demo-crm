@@ -82,6 +82,7 @@ export async function listSources() {
     name: r.name,
     sheetUrl: r.sheetUrl,
     campaignLabel: r.campaignLabel,
+    tags: r.tags,
     enabled: r.enabled,
     lastRowNumber: r.lastRowNumber,
     lastCheckedAt: r.lastCheckedAt?.toISOString() ?? null,
@@ -90,8 +91,13 @@ export async function listSources() {
   }));
 }
 
+/** Trimmed, de-duplicated and capped, as the webhook accepts them (10, 64 chars). */
+function cleanTags(tags: string[] | undefined): string[] {
+  return [...new Set((tags ?? []).map((t) => t.trim()).filter(Boolean))].slice(0, 10).map((t) => t.slice(0, 64));
+}
+
 export async function createSource(
-  input: { sheetUrl: string; name?: string | null; campaignLabel?: string | null },
+  input: { sheetUrl: string; name?: string | null; campaignLabel?: string | null; tags?: string[] },
   actorSub: string,
 ) {
   const parsed = parseSheetUrl(input.sheetUrl);
@@ -109,17 +115,22 @@ export async function createSource(
       spreadsheetId: parsed.spreadsheetId,
       gid: parsed.gid,
       campaignLabel: input.campaignLabel?.trim() || null,
+      tags: cleanTags(input.tags),
       createdBy: actorSub,
     },
   });
 }
 
-export async function updateSource(id: string, input: { name?: string; campaignLabel?: string | null; enabled?: boolean }) {
+export async function updateSource(
+  id: string,
+  input: { name?: string; campaignLabel?: string | null; tags?: string[]; enabled?: boolean },
+) {
   return prisma.sheetCheckSource.update({
     where: { id },
     data: {
       ...(input.name !== undefined && { name: input.name.trim() }),
       ...(input.campaignLabel !== undefined && { campaignLabel: input.campaignLabel?.trim() || null }),
+      ...(input.tags !== undefined && { tags: cleanTags(input.tags) }),
       ...(input.enabled !== undefined && { enabled: input.enabled }),
     },
   });
@@ -302,7 +313,7 @@ export async function runSheetCheck(opts: { trigger: "schedule" | "manual"; dryR
 
         let earliestUnresolved: SheetLead | null = null;
         for (const lead of missing) {
-          const { payload, externalRef } = buildPushPayload(lead, source.campaignLabel);
+          const { payload, externalRef } = buildPushPayload(lead, source.campaignLabel, source.tags);
           let outcome: Outcome;
           if (opts.dryRun) outcome = { kind: "not_pushed", reason: "Report-only check" };
           else if (!settings.pushMissing) outcome = { kind: "not_pushed", reason: "Adding missing leads is turned off" };

@@ -9,6 +9,7 @@
  */
 import { handle, ok, requireSession, ApiError } from "@/lib/api";
 import { can } from "@/lib/rbac";
+import { WHATSAPP_META_TEMPLATES, canUseFeature } from "@/lib/role-access";
 import { prisma } from "@/lib/prisma";
 import { listMessageTemplates, marketingApiEnabled } from "@/lib/whatsapp-cloud-api";
 import { shouldUseMarketingApi } from "@/lib/broadcast";
@@ -22,9 +23,18 @@ export async function GET(
 ) {
   return handle(async () => {
     const ctx = await requireSession();
-    const canBroadcast = can(ctx.roles, "messaging.send") && can(ctx.roles, "guests.view");
+    // Who may use templates is an admin-editable setting now, not a pair of
+    // permissions that happened to intersect. The old test was
+    // `messaging.send AND guests.view`, which excluded exactly one role:
+    // Sales holds the first and deliberately not the second, so the team
+    // sending the most WhatsApp was the team that could not reach a
+    // template. See lib/role-access.ts.
+    const canSendTemplates =
+      can(ctx.roles, "messaging.send") && (await canUseFeature(ctx.roles, WHATSAPP_META_TEMPLATES));
+    // The WhatsApp Numbers admin screens list templates too, and a read-only
+    // Viewer there is not sending anything.
     const canAdminView = can(ctx.roles, "whatsapp.manage") || can(ctx.roles, "whatsapp.view");
-    if (!canBroadcast && !canAdminView) {
+    if (!canSendTemplates && !canAdminView) {
       throw new ApiError("FORBIDDEN", "You cannot view message templates", 403);
     }
 

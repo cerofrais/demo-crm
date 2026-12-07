@@ -16,7 +16,7 @@ describe("Non-Leads column", () => {
   });
 
   it("is a real column with its own label", () => {
-    expect(STAGE_MAP.non_leads.label).toBe("Non-Leads");
+    expect(STAGE_MAP.non_leads?.label).toBe("Non-Leads");
     expect(STAGE_IDS).toContain("non_leads");
   });
 

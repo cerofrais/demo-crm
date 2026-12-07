@@ -3,29 +3,21 @@
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
-  Trash2, Search, Loader2, ChevronRight, Mail, MessageCircle, Phone,
-  StickyNote, ListTodo, FolderOpen, History, Paperclip, RefreshCw, X,
+  Trash2, Search, Loader2, ChevronRight, Mail, MessageCircle, Phone, StickyNote, ListTodo, FolderOpen, History, Paperclip, RefreshCw, X, RotateCcw,
 } from "lucide-react";
 import { Card, Input, Button, Badge, Dialog, Select, ScrollableTabs, type TabItem } from "@/components/ui";
 
-/** Same list the leads board and Tasks filters use. */
-const SOURCE_OPTIONS = [
-  ["website_form", "Website"],
-  ["whatsapp", "WhatsApp"],
-  ["instagram", "Instagram"],
-  ["facebook", "Facebook"],
-  ["referral", "Referral"],
-  ["walk_in", "Walk-in"],
-  ["phone", "Phone"],
-  ["google_sheets", "Google Sheets"],
-] as const;
 import { api } from "@/lib/client";
+import { stageLabel } from "@/lib/kanban";
 import { MessageBody } from "@/components/messaging/message-body";
 import { cn, formatIST } from "@/lib/utils";
 import { formatTag, sortTags } from "@/lib/lead-tags";
 import { TagFilterBar } from "@/components/leads/tag-filter-bar";
 import type { TagMatch } from "@/lib/tag-match";
 import type { DeletedLeadDetailDTO, DeletedLeadListItemDTO } from "@/lib/deleted-leads";
+import { formatMoney } from "@/lib/currency";
+import { SourceOptions } from "@/components/leads/source-options";
+import { leadSourceLabel } from "@/lib/lead-source";
 
 function when(iso: string): string {
   return formatIST(iso, { dateStyle: "medium", timeStyle: "short" });
@@ -96,10 +88,13 @@ function LeadDetail({ lead }: { lead: DeletedLeadDetailDTO }) {
           <Row label="Phone" value={lead.guestPhone} />
           <Row label="Email" value={lead.guestEmail} />
           <Row label="Stage when deleted" value={humanize(lead.stage)} />
-          <Row label="Source" value={humanize(lead.source)} />
+          <Row label="Source" value={leadSourceLabel(lead)} />
           <Row label="Campaign" value={lead.campaignLabel} />
           <Row label="Assigned to" value={lead.assignedToName} />
-          <Row label="Quoted price" value={lead.quotedPriceINR ? `₹${lead.quotedPriceINR.toLocaleString("en-IN")}` : null} />
+          <Row
+            label="Quoted price"
+            value={lead.quotedPriceINR ? formatMoney(lead.quotedPriceINR, lead.currency) : null}
+          />
           <Row label="Proposed dates" value={lead.proposedDates} />
           <Row label="Lost reason" value={lead.lostReason} />
           <Row label="AI score" value={lead.aiScore != null ? `${lead.aiScore}/100${lead.aiScoreReason ? ` — ${lead.aiScoreReason}` : ""}` : null} />
@@ -359,6 +354,9 @@ export function DeletedLeadsExplorer() {
   const [detailLoading, setDetailLoading] = useState(false);
   const [purgeTarget, setPurgeTarget] = useState<DeletedLeadListItemDTO | null>(null);
   const [purged, setPurged] = useState<string | null>(null);
+  const [restoring, setRestoring] = useState<string | null>(null);
+  const [restored, setRestored] = useState<{ name: string; stage: string } | null>(null);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
   // ?lead=<id> deep link — the Guests directory sends a guest whose only lead
   // was deleted straight here. The lead is pinned above the list rather than
   // just expanded in it, because it may sit well past the first page (the
@@ -393,6 +391,41 @@ export function DeletedLeadsExplorer() {
   useEffect(() => {
     api.get<string[]>("/api/deleted-leads/tags").then(setAvailableTags).catch(() => {});
   }, []);
+
+  /**
+   * Put a lead back on the board, in the stage it was in.
+   *
+   * Confirmed first, and the confirm names the stage: a lead restored into
+   * Lost/Dead is back but invisible to anyone looking at the live pipeline,
+   * which is not what "restore" sounds like it did.
+   */
+  async function restore(lead: DeletedLeadListItemDTO) {
+    const where = stageLabel(lead.stage as never);
+    if (
+      !window.confirm(
+        `Restore ${lead.guestName}'s lead? It goes back to the board in ${where}, with its history intact.`,
+      )
+    ) {
+      return;
+    }
+    setRestoring(lead.id);
+    setRestoreError(null);
+    try {
+      const res = await api.post<{ stage: string }>(`/api/deleted-leads/${lead.id}`, {});
+      // Dropped locally rather than refetching, same as a purge: the row has
+      // left the archive, and a reload would reset the reader's scroll.
+      setItems((prev) => prev.filter((l) => l.id !== lead.id));
+      if (expanded === lead.id) {
+        setExpanded(null);
+        setDetail(null);
+      }
+      setRestored({ name: lead.guestName, stage: stageLabel(res.stage as never) });
+    } catch (e) {
+      setRestoreError(e instanceof Error ? e.message : "Couldn't restore this lead");
+    } finally {
+      setRestoring(null);
+    }
+  }
 
   const toggleTag = useCallback((tag: string) => {
     setActiveTags((prev) => (prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]));
@@ -475,7 +508,7 @@ export function DeletedLeadsExplorer() {
               <div className="mt-1 flex flex-wrap items-center gap-2">
                 <span className="text-sm font-medium text-foreground">{focus.guestName}</span>
                 <Badge className="bg-secondary text-[10px]">{humanize(focus.stage)}</Badge>
-                <span className="text-xs text-muted-foreground">{humanize(focus.source)}</span>
+                <span className="text-xs text-muted-foreground">{leadSourceLabel(focus)}</span>
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-muted-foreground">
                 <span>{focus.guestPhone ?? "no phone"}</span>
@@ -512,9 +545,7 @@ export function DeletedLeadsExplorer() {
           className="h-8 w-40 text-xs"
         >
           <option value="">All sources</option>
-          {SOURCE_OPTIONS.map(([v, l]) => (
-            <option key={v} value={v}>{l}</option>
-          ))}
+          <SourceOptions />
         </Select>
         <Button size="sm" variant="outline" onClick={() => load()} className="h-8 gap-1 text-xs">
           <RefreshCw className="h-3 w-3" /> Refresh
@@ -569,7 +600,7 @@ export function DeletedLeadsExplorer() {
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-sm font-medium text-foreground">{lead.guestName}</span>
                   <Badge className="bg-secondary text-[10px]">{humanize(lead.stage)}</Badge>
-                  <span className="text-xs text-muted-foreground">{humanize(lead.source)}</span>
+                  <span className="text-xs text-muted-foreground">{leadSourceLabel(lead)}</span>
                   {lead.campaignLabel && (
                     <Badge className="bg-brand-100 text-[10px] text-brand-700">{lead.campaignLabel}</Badge>
                   )}
@@ -608,8 +639,22 @@ export function DeletedLeadsExplorer() {
                 </div>
               </div>
             </button>
-              {/* Outside the expand button so it can't be hit while aiming to
-                  open the row — a purge is irreversible. */}
+              {/* Outside the expand button so neither can be hit while
+                  aiming to open the row — one is irreversible, and the
+                  other puts a lead back in front of staff. */}
+              <button
+                onClick={() => restore(lead)}
+                disabled={restoring === lead.id}
+                title="Put this lead back on the board"
+                aria-label={`Restore ${lead.guestName}`}
+                className="my-3 ml-3 shrink-0 rounded-md p-2 text-muted-foreground hover:bg-brand-100 hover:text-brand-700 disabled:opacity-50"
+              >
+                {restoring === lead.id ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <RotateCcw className="h-4 w-4" />
+                )}
+              </button>
               <button
                 onClick={() => setPurgeTarget(lead)}
                 title="Permanently delete this lead"
@@ -661,6 +706,24 @@ export function DeletedLeadsExplorer() {
             setPurged(name);
           }}
         />
+      )}
+
+      {restored && (
+        <div className="fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-md bg-foreground px-4 py-2 text-xs text-background shadow-lg">
+          Restored {restored.name}&apos;s lead to {restored.stage}.
+          <button onClick={() => setRestored(null)} className="ml-3 underline">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {restoreError && (
+        <div className="fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-md bg-destructive px-4 py-2 text-xs text-destructive-foreground shadow-lg">
+          {restoreError}
+          <button onClick={() => setRestoreError(null)} className="ml-3 underline">
+            Dismiss
+          </button>
+        </div>
       )}
 
       {purged && (

@@ -13,6 +13,7 @@ const schema = z.object({
   sheetUrl: z.string().trim().min(1).max(500),
   name: z.string().trim().max(120).nullable().optional(),
   campaignLabel: z.string().trim().max(120).nullable().optional(),
+  tags: z.array(z.string().trim().min(1).max(64)).max(10).optional(),
 });
 
 export async function POST(req: NextRequest) {

@@ -8,6 +8,7 @@ import { Card, Badge, Button, Dialog, Input, Textarea, Select } from "@/componen
 import { LibraryFileField, type LibraryFile } from "@/components/messaging/library-file-field";
 import { templateNeedsHeaderImage, templateBodyParams } from "@/lib/whatsapp-template";
 import { api } from "@/lib/client";
+import { explainWhatsAppFailure } from "@/lib/whatsapp-error";
 import { cn, formatIST } from "@/lib/utils";
 
 interface BroadcastJobDTO {
@@ -85,10 +86,19 @@ function splitErrorCode(errorDetail: string): { code: string; message: string } 
 
 function downloadFailedRecipientsCsv(job: BroadcastJobDTO, recipients: RecipientDTO[]) {
   const failed = recipients.filter((r) => r.status === "failed");
-  const header = ["Name", "Phone", "Error Code", "Error Message"];
+  // "What it means" is the column someone sorting this sheet actually acts
+  // on — a dead number is a data-cleanup job, a marketing cap is a pacing
+  // one, and Meta's own wording distinguishes them nowhere.
+  const header = ["Name", "Phone", "Error Code", "What it means", "Error Message"];
   const rows = failed.map((r) => {
     const { code, message } = splitErrorCode(r.errorDetail ?? "");
-    return [r.guestName, r.guestPhone ?? "", code, message];
+    return [
+      r.guestName,
+      r.guestPhone ?? "",
+      code,
+      explainWhatsAppFailure(r.errorDetail)?.summary ?? "",
+      message,
+    ];
   });
   const csv = [header, ...rows].map((row) => row.map(csvCell).join(",")).join("\n");
 
@@ -304,7 +314,19 @@ export function BroadcastStatusManager({ canDelete }: { canDelete: boolean }) {
                                 {r.guestName} <span className="text-muted-foreground">· {r.guestPhone ?? "no phone"}</span>
                               </div>
                               {r.errorDetail && (
-                                <div className="truncate text-xs text-destructive">{r.errorDetail}</div>
+                                <div className="truncate text-xs text-destructive" title={r.errorDetail}>
+                                  {(() => {
+                                    const f = explainWhatsAppFailure(r.errorDetail);
+                                    if (!f) return null;
+                                    return (
+                                      <>
+                                        {f.code && <span className="font-mono font-medium">{f.code}</span>}
+                                        {f.code && " · "}
+                                        {f.summary}
+                                      </>
+                                    );
+                                  })()}
+                                </div>
                               )}
                             </div>
                             {r.sentAt && (

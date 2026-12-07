@@ -32,11 +32,19 @@ export interface EnquiryDTO {
   id: string;
   stage: EnquiryStage;
   source: string;
+  /** Website leads: the form it came from (lib/website-forms.ts). */
+  websiteForm: string | null;
   assignedToSub: string | null;
   assignedToName: string | null;
   isReturningFlag: boolean;
   quotedPriceINR: number | null;
+  /** What currency the amounts on this lead are in — the quote, the per-day
+   *  rate and their total. "INR" unless a rep changed it. The amount fields
+   *  keep their historical INR suffix; see lib/currency.ts. */
+  currency: string;
   campaignLabel: string | null;
+  /** Set when this lead is linked to others as the same person. */
+  linkGroupId: string | null;
   /** Free-text captured at intake (e.g. lead-gen form Q&A) — distinct from the remarks timeline. */
   intakeNotes: string | null;
   /** Check-in date the guest asked for at intake. ISO; date-only in meaning. */
@@ -70,6 +78,8 @@ export interface EnquiryDTO {
   doctorDecision: "accepted" | "rejected" | "needs_phone_consult" | null;
   doctorDecisionAt: string | null;
   doctorDecisionNote: string | null;
+  /** When the phone consultation a "needs_phone_consult" decision asked for was held. */
+  consultationDoneAt: string | null;
   /** An open, undecided "move to Lost/Dead" request exists for this lead. */
   lostRequestPending: boolean;
   /** Open tasks on this lead: the true count plus the soonest-due few.
@@ -77,6 +87,9 @@ export interface EnquiryDTO {
   openTasks: {
     count: number;
     items: { id: string; title: string; dueAt: string | null; kind: string }[];
+    /** A colleague's remark on this lead the owner has not read — what
+     *  outlines it on the board and in the table. See lib/lead-highlight.ts. */
+    remarkFollowup: boolean;
   };
   /** Meta's 24-hour customer-service window, when one is currently open on
    *  this guest — i.e. they messaged one of our numbers within the last 24h,
@@ -100,9 +113,22 @@ export interface MessageDTO {
   fromEmail: string | null;
   toEmail: string | null;
   status: string;
+  /** Why a failed message failed, as the provider put it ("131026: Message
+   *  Undeliverable."). Rendered through explainWhatsAppFailure so the thread
+   *  shows the code and a line a rep can act on, rather than a bare red
+   *  "Failed" that reads the same for a dead number and a Meta outage. */
+  errorDetail?: string | null;
   needsReview: boolean;
+  /** The lead this message is filed on. Null for an email nobody opened a lead
+   *  for — what the "Create lead from this email" button keys on. */
+  enquiryId?: string | null;
   createdAt: string;
-  attachment: { id: string; filename: string; mimeType: string } | null;
+  /** `sizeBytes` is set wherever a thread may draw the file in place — it
+   *  decides whether an image is small enough to. */
+  attachment: { id: string; filename: string; mimeType: string; sizeBytes?: number } | null;
+  /** Every attachment WE sent that is still downloadable. `attachment` is
+   *  the first of these, kept for the callers that only ever expect one. */
+  attachments: { id: string; filename: string; mimeType: string }[];
   /** Every attachment the email carried, by filename — received ones too,
    *  whose files are not stored. Drives the paperclip on the message. */
   attachmentNames?: string[];

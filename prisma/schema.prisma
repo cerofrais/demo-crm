@@ -11,8 +11,8 @@ generator client {
 
 datasource db {
   provider  = "postgresql"
-  url       = env("DATABASE_URL")          // pooled (PgBouncer) — app runtime
-  directUrl = env("DIRECT_DATABASE_URL")   // direct — migrations
+  url       = env("DATABASE_URL") // pooled (PgBouncer) — app runtime
+  directUrl = env("DIRECT_DATABASE_URL") // direct — migrations
 }
 
 // ---------------------------------------------------------------------------
@@ -21,18 +21,19 @@ datasource db {
 
 /// Kanban pipeline stages, derived from the Sales Flow doc.
 enum EnquiryStage {
-  new_lead             // Receive lead
-  contacted            // WhatsApp + email sent
-  rnr                  // Responded Not Reached — in follow-up
-  qualified            // Interest understood / interested
-  pricing_shared       // Pricing & package details shared
-  doctor_consultation  // Doctor discovery call scheduled/done
-  payment_received     // Payment collected, awaiting booking confirmation
-  booking_confirmed    // Booked
-  converted            // Checked in / completed
-  staff                // Parked with general staff — not being actively worked, not dead yet
-  non_leads            // Not a lead at all — spam, vendors, wrong number, internal
-  lost                 // Dead / not interested
+  new_lead // Receive lead
+  contacted // RETIRED — no longer a board column. Kept because ~1,470
+  // Activity rows record moves through it; see lib/kanban.ts.
+  rnr // Responded Not Reached — in follow-up
+  qualified // Interest understood / interested
+  pricing_shared // Pricing & package details shared
+  doctor_consultation // Doctor discovery call scheduled/done
+  payment_received // Payment collected, awaiting booking confirmation
+  booking_confirmed // Booked
+  converted // Checked in / completed
+  staff // Parked with general staff — not being actively worked, not dead yet
+  non_leads // Not a lead at all — spam, vendors, wrong number, internal
+  lost // Dead / not interested
 }
 
 enum LeadSource {
@@ -44,6 +45,12 @@ enum LeadSource {
   walk_in
   phone
   email
+  /// Opened by the pre-booking screening form, which arrives by email.
+  pre_arrival
+  /// Opened by the complimentary doctor consultation form.
+  complimentary
+  add_on
+  google_search
   google_sheets
   other
 }
@@ -102,6 +109,10 @@ enum TaskKind {
   /// Standing chase on a lead sitting in Payment Pending. Opened when the
   /// lead enters that stage, closed when it leaves — see lib/tasks.ts.
   payment_pending
+  /// Somebody other than the lead's owner left a remark or a comment on it —
+  /// one open task in the OWNER's queue so the note is read rather than
+  /// discovered next time they happen to open the lead. See lib/tasks.ts.
+  remark_followup
 }
 
 enum DoctorDecision {
@@ -132,7 +143,17 @@ model Guest {
   // nullable: email/social-sourced leads may have no phone (unique still allows many NULLs)
   phone            String?        @unique
   email            String?        @unique
+  /// Permanent health ID, "TREH-YYYYMMDDNNNNNN": property code, a date, and a
+  /// six-digit running number (see lib/uhid.ts). Issued once, never reused or
+  /// rewritten — it is printed on the guest's clinical forms.
+  uhid             String?        @unique
+  clinicalForms    ClinicalForm[]
+  visitRecords     VisitRecord[]
   dateOfBirth      DateTime?
+  /// The age a pre-arrival form stated, and the day it said so. Used where
+  /// there is no date of birth; never turned into one.
+  formAge          Int?
+  formAgeOn        DateTime?      @db.Date
   gender           String?
   city             String?
   /// Where the guest works and what they do there. Captured from the lead
@@ -168,12 +189,14 @@ model Guest {
   updatedAt        DateTime       @updatedAt
 
   healthProfiles HealthProfile[]
-  enquiries     Enquiry[]
-  memberships   Membership[]
-  documents     Document[]
-  messages      Message[]
-  calls         Call[]
-  aiDecisions   AiDecision[]
+  enquiries      Enquiry[]
+  memberships    Membership[]
+  documents      Document[]
+  messages       Message[]
+  calls          Call[]
+  aiDecisions    AiDecision[]
+  stays          Stay[]          @relation("StayGuest")
+  companionStays Stay[]          @relation("StayCompanion")
 
   @@index([fullName])
   @@index([isReturning])
@@ -191,28 +214,31 @@ model Guest {
 /// carries its own subject, and the Guest it hangs off is the phone's owner
 /// rather than necessarily the person the record is about.
 model HealthProfile {
-  id            String   @id @default(uuid())
-  guestId       String
-  guest         Guest    @relation(fields: [guestId], references: [id], onDelete: Cascade)
+  id              String   @id @default(uuid())
+  guestId         String
+  guest           Guest    @relation(fields: [guestId], references: [id], onDelete: Cascade)
   /// Who this record is ABOUT, as the form gave it. Null on records written
   /// before per-submission records existed, and on ones a doctor created by
   /// hand from the guest page — both mean "the guest themselves".
-  subjectName   String?
-  subjectPhone  String?
+  subjectName     String?
+  subjectPhone    String?
   /// Another record shares this subject's name + phone. Never resolved
   /// automatically: a second form for the same person may be a correction or
   /// a genuine second visit, and only a human can tell which. Set on every
   /// record in the group, so finding one finds them all.
-  hasDuplicate  Boolean  @default(false)
+  hasDuplicate    Boolean  @default(false)
+  /// From the complimentary doctor consultation form, not the pre-booking
+  /// screening form. Listed on its own tab of Health Records.
+  complimentary   Boolean  @default(false)
   /// RFC Message-ID of the form email this came from — the idempotency key.
   /// Without it a replay or a re-poll would create the record twice, which
   /// is exactly the failure mode this model is meant to end.
-  sourceMessageId String? @unique
-  encryptedData Bytes // AES-256-GCM ciphertext (see lib/crypto.ts)
-  iv            Bytes // per-record initialization vector
-  authTag       Bytes // GCM auth tag
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  sourceMessageId String?  @unique
+  encryptedData   Bytes // AES-256-GCM ciphertext (see lib/crypto.ts)
+  iv              Bytes // per-record initialization vector
+  authTag         Bytes // GCM auth tag
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
 
   @@index([guestId])
   @@index([subjectPhone, subjectName])
@@ -223,26 +249,38 @@ model HealthProfile {
 // ---------------------------------------------------------------------------
 
 model Enquiry {
-  id              String       @id @default(uuid())
-  guestId         String
-  guest           Guest        @relation(fields: [guestId], references: [id])
-  stage           EnquiryStage @default(new_lead)
-  source          LeadSource
+  id                  String          @id @default(uuid())
+  guestId             String
+  guest               Guest           @relation(fields: [guestId], references: [id])
+  stage               EnquiryStage    @default(new_lead)
+  source              LeadSource
+  /// For a website lead, the id of the form it came from (lib/website-forms.ts).
+  websiteForm         String?
   /// Keycloak `sub` of the assigned staff member (null = unassigned queue)
-  assignedToSub   String?
-  assignedToName  String?
-  packageId       String?
-  package         Package?     @relation(fields: [packageId], references: [id])
-  referralCodeId  String?
-  referralCode    ReferralCode? @relation(fields: [referralCodeId], references: [id])
-  isReturningFlag Boolean      @default(false)
-  quotedPriceINR  Int?
-  proposedDates   String?
+  assignedToSub       String?
+  assignedToName      String?
+  packageId           String?
+  package             Package?        @relation(fields: [packageId], references: [id])
+  referralCodeId      String?
+  referralCode        ReferralCode?   @relation(fields: [referralCodeId], references: [id])
+  isReturningFlag     Boolean         @default(false)
+  /// The currency EVERY amount on this lead is in — the quote, the per-day
+  /// rate, and the total derived from them. One per lead: a quote in dollars
+  /// beside a nightly rate in rupees is a data-entry mistake, not a case
+  /// worth supporting. See lib/currency.ts for the supported set.
+  ///
+  /// The two amount columns keep their INR suffix. It is historical — the
+  /// Ask-the-Database catalogue, the AI prompts, the deleted-lead archive and
+  /// any saved query all name them, so renaming is a wide, risky change for a
+  /// cosmetic gain. THIS column is what says what those numbers mean.
+  currency            String          @default("INR")
+  quotedPriceINR      Int?
+  proposedDates       String?
   /// The check-in date the guest ASKED for at intake — read off the website
   /// enquiry form's "Preferred Check in Date". Their stated preference, not a
   /// confirmed booking, and deliberately separate from `proposedDates` (free
   /// text, currently unused anywhere in the app).
-  preferredCheckIn DateTime?
+  preferredCheckIn    DateTime?
   /// Booking detail a rep fills in once a stay is being firmed up. Every
   /// field is optional and independent — a lead can have a room category and
   /// no price, and most leads have none of them at all.
@@ -251,57 +289,65 @@ model Enquiry {
   /// single occupancy AND clears it on the switch, so the pair can never
   /// disagree; anything reading these must still tolerate a companion name
   /// on a single booking, since older rows were never validated.
-  occupancy        Occupancy?
-  companionName    String?
+  occupancy           Occupancy?
+  companionName       String?
   /// Length of stay in days, as sold.
-  stayDays         Int?
+  stayDays            Int?
   /// Rooms booked. Independent of occupancy: a family can take two double
   /// rooms, so this is not derivable from `occupancy`.
-  roomCount        Int?
-  pricePerDayINR   Int?
-  roomCategory     RoomCategory?
-  lostReason      String?
-  campaignLabel   String?
+  roomCount           Int?
+  pricePerDayINR      Int?
+  roomCategory        RoomCategory?
+  lostReason          String?
+  campaignLabel       String?
+  /// Set when this lead has been recognised as the same person as another.
+  /// Null for the overwhelming majority — nothing changes for a lead that
+  /// has never been linked. See LeadLinkGroup.
+  linkGroupId         String?
+  linkGroup           LeadLinkGroup?  @relation(fields: [linkGroupId], references: [id], onDelete: SetNull)
   /// Permanent idempotency key for inbound webhook leads (e.g. a Meta lead-gen
   /// row id, via the n8n integration's Idempotency-Key header). Lets a
   /// reconciliation/replay re-POST the same source row at any time without
   /// risking a duplicate card — unlike the webhook's own Idempotency-Key
   /// check (enquiry-form/route.ts), which only dedupes within a 24h window.
-  externalRef     String?      @unique
+  externalRef         String?         @unique
   /// Free-text captured at intake (e.g. lead-gen form Q&A pushed by the n8n
   /// automation) — a single optional field, deliberately NOT the Note[]
   /// remarks timeline below. Editable from the lead drawer.
-  intakeNotes     String?
+  intakeNotes         String?
   /// effective tags on the card: persisted system tags (age/revisit/source) + custom
-  tags            String[]     @default([])
+  tags                String[]        @default([])
   /// ordering within a kanban column
-  boardPosition   Int          @default(0)
+  boardPosition       Int             @default(0)
   /// true when the card needs staff attention (inbound email / new task) — cleared when drawer is opened
-  needsAttention  Boolean      @default(false)
+  needsAttention      Boolean         @default(false)
   /// AI conversion-likelihood score 0–100 (background pipeline)
-  aiScore         Int?
-  aiScoreReason   String?
-  aiScoredAt      DateTime?
+  aiScore             Int?
+  aiScoreReason       String?
+  aiScoredAt          DateTime?
   /// saved AI Assist result: { summary, nextActions, draft } — persists across
   /// drawer close/reopen; only regenerated when the rep explicitly requests it
-  aiAssist        Json?
-  aiAssistAt      DateTime?
-  lastActivityAt  DateTime     @default(now())
-  createdAt       DateTime     @default(now())
-  updatedAt       DateTime     @updatedAt
+  aiAssist            Json?
+  aiAssistAt          DateTime?
+  lastActivityAt      DateTime        @default(now())
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
   /// Soft delete (admin-only "delete lead ticket") — keeps Notes/Tasks/
   /// Messages/Calls/AiDecisions intact instead of cascading, same convention
   /// as Guest.deletedAt. Excluded from listEnquiries and dashboard counts.
-  deletedAt       DateTime?
+  deletedAt           DateTime?
   /// Stamped the moment a lead enters "lost" — the auto-delete sweep counts
   /// LeadDeletionSettings.autoDeleteDays from this timestamp. Cleared if the
   /// lead is moved out of "lost" again, so a later re-entry restarts the clock.
-  lostAt          DateTime?
+  lostAt              DateTime?
   /// Doctor's Accept/Reject/Needs-phone-consult call on a consultation-stage lead.
   doctorDecision      DoctorDecision?
   doctorDecisionAt    DateTime?
   doctorDecisionBySub String?
   doctorDecisionNote  String?
+  /// The phone consultation a "needs_phone_consult" decision asked for.
+  consultationDoneAt    DateTime?
+  consultationDoneBySub String?
 
   notes       Note[]
   activities  Activity[]
@@ -310,11 +356,32 @@ model Enquiry {
   tasks       Task[]
   calls       Call[]
   aiDecisions AiDecision[]
+  stays       Stay[]
 
   @@index([stage, assignedToSub])
   @@index([guestId])
+  @@index([linkGroupId])
   @@index([lastActivityAt])
   @@index([tags], type: Gin)
+}
+
+/// Two or more leads that turn out to be the same person.
+///
+/// A guest who writes in from a second number gets a second lead, which is
+/// correct — we did not know. Once somebody recognises them, the leads are
+/// joined rather than merged: each keeps its own thread, its own number and
+/// its own history, because that is what actually happened, and a merge
+/// would have to pick one number to throw away.
+///
+/// A GROUP rather than a link between two rows: a guest can turn up on a
+/// third number, and "who is this linked to" has to stay one lookup instead
+/// of a transitive walk that can disagree with itself.
+model LeadLinkGroup {
+  id        String    @id @default(uuid())
+  enquiries Enquiry[]
+  createdBy String?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
 }
 
 /// Shared tag vocabulary. System tags (age/revisit/source) are applied
@@ -338,18 +405,18 @@ enum NoteKind {
 }
 
 model Note {
-  id        String   @id @default(uuid())
+  id                   String    @id @default(uuid())
   /// Every note written before comments existed is a remark, which is what
   /// they were.
-  kind      NoteKind @default(remark)
-  enquiryId String
-  enquiry   Enquiry  @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
-  authorSub String
-  authorName String?
+  kind                 NoteKind  @default(remark)
+  enquiryId            String
+  enquiry              Enquiry   @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
+  authorSub            String
+  authorName           String?
   /// Snapshot of the author's primary role at write time (e.g. "ADMIN") — an
   /// admin's remark renders in a distinct color in the Activity tab.
-  authorRole String?
-  body      String
+  authorRole           String?
+  body                 String
   /// An optional voice note or file attached to this remark — a real
   /// Document row (so it's visible in the Documents tab too), same pattern
   /// as Message.attachmentDocumentId. SetNull (not the default Restrict) so
@@ -357,7 +424,7 @@ model Note {
   /// cascade that removes Notes, never trips a FK violation here.
   attachmentDocumentId String?
   attachmentDocument   Document? @relation(fields: [attachmentDocumentId], references: [id], onDelete: SetNull)
-  createdAt DateTime @default(now())
+  createdAt            DateTime  @default(now())
 
   @@index([enquiryId, createdAt])
 }
@@ -367,16 +434,16 @@ model Note {
 // ---------------------------------------------------------------------------
 
 model Package {
-  id           String       @id @default(uuid())
+  id           String    @id @default(uuid())
   name         String
   category     String // residential | day | corporate
   durationDays Int
   basePriceINR Int
-  therapies    String[]     @default([])
-  isActive     Boolean      @default(true)
+  therapies    String[]  @default([])
+  isActive     Boolean   @default(true)
   enquiries    Enquiry[]
-  createdAt    DateTime     @default(now())
-  updatedAt    DateTime     @updatedAt
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
 }
 
 model Membership {
@@ -420,25 +487,30 @@ model ReferralCode {
 // ---------------------------------------------------------------------------
 
 model Document {
-  id         String           @id @default(uuid())
-  guestId    String?
-  guest      Guest?           @relation(fields: [guestId], references: [id])
-  enquiryId  String?
-  enquiry    Enquiry?         @relation(fields: [enquiryId], references: [id])
-  category   DocumentCategory
-  filename   String
-  mimeType   String
-  storageKey String // MinIO/S3 object key
-  sizeBytes  Int
-  uploadedBy String // Keycloak sub — "inbound-whatsapp" for received media
-  createdAt  DateTime         @default(now())
-  messages   Message[]
-  notes      Note[]
-  autoReplies AutoReply[]
-  welcomeEmails WelcomeEmailSetting[]
+  id                       String                @id @default(uuid())
+  guestId                  String?
+  guest                    Guest?                @relation(fields: [guestId], references: [id])
+  enquiryId                String?
+  enquiry                  Enquiry?              @relation(fields: [enquiryId], references: [id])
+  category                 DocumentCategory
+  filename                 String
+  mimeType                 String
+  storageKey               String // MinIO/S3 object key
+  sizeBytes                Int
+  /// Set on a scan of a handwritten form filed against a clinical form entry.
+  clinicalFormId           String?
+  clinicalForm             ClinicalForm?         @relation(fields: [clinicalFormId], references: [id], onDelete: SetNull)
+  uploadedBy               String // Keycloak sub — "inbound-whatsapp" for received media
+  createdAt                DateTime              @default(now())
+  messages                 Message[]
+  notes                    Note[]
+  autoReplies              AutoReply[]           @relation("AutoReplyAttachment")
+  autoReplyTemplateHeaders AutoReply[]           @relation("AutoReplyTemplateHeader")
+  welcomeEmails            WelcomeEmailSetting[]
 
   @@index([guestId])
   @@index([enquiryId])
+  @@index([clinicalFormId])
 }
 
 /// Append-only audit log. The app role has no DELETE on this table (DPDP).
@@ -463,83 +535,91 @@ model Activity {
 // ---------------------------------------------------------------------------
 
 model Message {
-  id          String           @id @default(uuid())
+  id                    String           @id @default(uuid())
   // Email threads are GUEST-level; enquiry is optional (doctor convos have none).
-  guestId     String?
-  guest       Guest?           @relation(fields: [guestId], references: [id])
-  enquiryId   String?
-  enquiry     Enquiry?         @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
+  guestId               String?
+  guest                 Guest?           @relation(fields: [guestId], references: [id])
+  enquiryId             String?
+  enquiry               Enquiry?         @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
   // Which mailbox/number this message belongs to: "sales" | "doctor" for email
   // (role-based), or a WhatsAppNumber.instanceName for whatsapp.
-  mailboxId   String           @default("sales")
-  channel     MessageChannel   @default(email)
-  direction   MessageDirection
-  subject     String?
-  body        String // plain text
-  bodyHtml    String?
-  fromEmail   String?
-  toEmail     String?
-  messageId   String?          @unique // RFC 5322 Message-ID for threading + dedup
-  inReplyTo   String?
-  references  String[]         @default([])
-  templateId  String?
+  mailboxId             String           @default("sales")
+  channel               MessageChannel   @default(email)
+  direction             MessageDirection
+  subject               String?
+  body                  String // plain text
+  bodyHtml              String?
+  fromEmail             String?
+  toEmail               String?
+  messageId             String?          @unique // RFC 5322 Message-ID for threading + dedup
+  inReplyTo             String?
+  references            String[]         @default([])
+  templateId            String?
   /// Meta's approved template, by name, when the message was sent as one.
   /// Distinct from templateId above, which is a CRM MessageTemplate. Kept
   /// beside the rendered body rather than inside it: the thread shows both,
   /// and a report can group by campaign without parsing message text.
-  metaTemplateName String?
-  status      String           @default("sent") // sent | delivered | read | failed
-  errorDetail String?
-  externalId  String? // provider message id
+  metaTemplateName      String?
+  status                String           @default("sent") // sent | delivered | read | failed
+  errorDetail           String?
+  externalId            String? // provider message id
   /// Copied from the broadcast that sent this message (WhatsApp) or from the
   /// bulk-email request (which has no job row). Read back when the guest
   /// replies, to tag their lead — see lib/reply-tag.ts.
-  replyTag    String?
+  replyTag              String?
   /// Set when this outbound message was produced by an EmailAutoReply rule.
   /// Doubles as the cooldown key: "have we auto-replied to this address
   /// recently" is answered without a second table.
-  autoReplyRuleId    String?
-  needsReview Boolean          @default(false) // unmatched inbound flagged for staff
+  autoReplyRuleId       String?
+  needsReview           Boolean          @default(false) // unmatched inbound flagged for staff
   // Inline media (WhatsApp images/audio/documents; not used by email today,
   // which surfaces attachments via the Documents tab instead — see docs/17).
-  attachmentDocumentId String?
+  attachmentDocumentId  String?
   /// Every attachment the email carried, by filename — received ones included,
   /// whose files are NOT stored (only the fact of them and their names). Lets
   /// the conversation show a paperclip on a message without the CRM starting
   /// to hold whatever a guest happens to attach, which can be a medical report.
-  attachmentNames      String[] @default([])
-  attachmentDocument   Document? @relation(fields: [attachmentDocumentId], references: [id])
+  attachmentNames       String[]         @default([])
+  /// Every attachment WE sent, by Document id — an email can reasonably
+  /// carry a brochure and a rate card at once. attachmentDocumentId above
+  /// holds the first of them as well, so the relation, the inline WhatsApp
+  /// media path and every existing query keep working untouched.
+  ///
+  /// Only ever OUR files: a received attachment is recorded by name alone
+  /// (see attachmentNames) and deliberately not stored.
+  attachmentDocumentIds String[]         @default([])
+  attachmentDocument    Document?        @relation(fields: [attachmentDocumentId], references: [id])
   /// Speech-to-text for an attached WhatsApp voice note, same pipeline as call
   /// recordings: `transcript` is the native script as spoken, `transcriptEnglish`
   /// the translation staff actually read. Both null until the background pass
   /// has run — see lib/ai/voice-note-transcribe.ts.
-  transcript          String?
-  transcriptEnglish   String?
-  transcriptLanguage  String?
-  transcribedAt       DateTime?
+  transcript            String?
+  transcriptEnglish     String?
+  transcriptLanguage    String?
+  transcribedAt         DateTime?
   /// Why the last attempt produced nothing (ASR down, no speech in the clip).
   /// Kept so the UI can say so instead of showing a permanent "Transcribing…".
-  transcriptError     String?
+  transcriptError       String?
   /// Attempts so far. Caps retries on a clip that will never decode, and is
   /// what the background sweep orders and filters on.
-  transcriptAttempts  Int       @default(0)
+  transcriptAttempts    Int              @default(0)
   /// When the last attempt started. Spaces retries out, so an ASR outage
   /// can't burn all three attempts inside two pipeline ticks.
-  transcriptAttemptAt DateTime?
+  transcriptAttemptAt   DateTime?
   /// Set only for a bulk-broadcast send — which trigger it belongs to, for
   /// the Broadcast Status page's per-recipient view. Never set for a 1:1
   /// send or an inbound message. Deleting a trigger there (see
   /// BroadcastJob.deletedAt) never touches this row — the guest's own
   /// conversation thread is a separate, unaffected surface.
-  broadcastJobId String?
-  broadcastJob   BroadcastJob? @relation(fields: [broadcastJobId], references: [id])
-  createdAt   DateTime         @default(now())
+  broadcastJobId        String?
+  broadcastJob          BroadcastJob?    @relation(fields: [broadcastJobId], references: [id])
+  createdAt             DateTime         @default(now())
   // CRM-side correction/redaction of a message record — never touches
   // WhatsApp itself, just tags the local copy for staff visibility.
-  editedAt    DateTime?
-  editedBySub String?
-  deletedAt   DateTime?
-  deletedBySub String?
+  editedAt              DateTime?
+  editedBySub           String?
+  deletedAt             DateTime?
+  deletedBySub          String?
 
   @@index([enquiryId, createdAt])
   @@index([guestId, mailboxId, createdAt])
@@ -558,9 +638,9 @@ model Message {
 /// Per-mailbox IMAP cursor so the poller only fetches new mail and never marks
 /// messages read (staff may also read the inbox directly).
 model MailboxState {
-  mailboxId String   @id // "sales" | "doctor"
-  folder    String   @default("INBOX")
-  lastUid   Int      @default(0)
+  mailboxId   String   @id // "sales" | "doctor"
+  folder      String   @default("INBOX")
+  lastUid     Int      @default(0)
   /// IMAP UIDVALIDITY of the account currently behind this mailboxId. UIDs
   /// are only comparable within one (server, UIDVALIDITY) pair — if the env
   /// creds for this role get pointed at a different mailbox account, the old
@@ -569,7 +649,7 @@ model MailboxState {
   /// UID 1 and imports the whole inbox as leads. A change here forces the
   /// same re-anchor-without-importing path as a brand new mailboxId.
   uidValidity BigInt?
-  updatedAt DateTime @updatedAt
+  updatedAt   DateTime @updatedAt
 }
 
 /// A WhatsApp number connected via Evolution API. One row per "instance" —
@@ -577,29 +657,29 @@ model MailboxState {
 /// messages, the same way it stores "sales"/"doctor" for email (no FK; kept
 /// as a plain string like the email mailboxes for consistency).
 model WhatsAppNumber {
-  id            String   @id @default(uuid())
-  label         String
+  id                String   @id @default(uuid())
+  label             String
   /// E.164, filled in once the QR pairing completes and Evolution reports it.
-  phoneNumber   String?
+  phoneNumber       String?
   /// Evolution API instance name (slug, unique) — also used as Message.mailboxId.
-  instanceName  String   @unique
+  instanceName      String   @unique
   /// Evolution API instance-scoped token — never returned to the client.
-  instanceToken String
+  instanceToken     String
   /// pending (created, awaiting QR scan) | connecting | connected | disconnected
-  status        String   @default("pending")
-  isDefault     Boolean  @default(false)
+  status            String   @default("pending")
+  isDefault         Boolean  @default(false)
   /// Whether staff can select this number to send from (dropdown, broadcast,
   /// "this is your own number" default). Off = fully hidden from that pool
   /// without disconnecting it — for scaling down how many of many connected
   /// numbers are actually offered to staff. Existing message history and
   /// in-progress conversations on this number are unaffected.
-  shared        Boolean  @default(true)
+  shared            Boolean  @default(true)
   /// "baileys" (QR-paired, unofficial WhatsApp Web protocol) | "cloud_api"
   /// (official Meta WhatsApp Business Platform). Governs how send/broadcast
   /// composes a message — a cloud_api number can only send free-form text
   /// inside an open 24h customer-service window; outside it (the normal case
   /// for a bulk/marketing send) it must use an approved message template.
-  integration       String  @default("baileys")
+  integration       String   @default("baileys")
   /// Cloud API only — Meta's WhatsApp Business Account id, which owns the
   /// number's message templates.
   wabaId            String?
@@ -609,12 +689,12 @@ model WhatsAppNumber {
   /// Cloud API only — permanent System User access token for this WABA.
   /// Never returned to the client, same handling as instanceToken.
   metaAccessToken   String?
-  createdBy     String
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
+  createdBy         String
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
 
-  autoReplies AutoReply[]
-  autoTags    AutoTag[]
+  autoReplies   AutoReply[]
+  autoTags      AutoTag[]
   scheduledTags ScheduledTag[]
 }
 
@@ -634,29 +714,54 @@ enum AutoReplyKind {
 }
 
 model AutoReply {
-  id       String         @id @default(uuid())
-  numberId String
-  number   WhatsAppNumber @relation(fields: [numberId], references: [id], onDelete: Cascade)
-  kind     AutoReplyKind  @default(trigger)
+  id                       String         @id @default(uuid())
+  numberId                 String
+  number                   WhatsAppNumber @relation(fields: [numberId], references: [id], onDelete: Cascade)
+  kind                     AutoReplyKind  @default(trigger)
   /// Case-insensitive substring match against the inbound message body.
   /// Null/empty = matches every inbound message on this number.
   /// Always null for kind=welcome (welcome is event-driven, not text-driven).
-  triggerWord String?
-  replyText   String
+  triggerWord              String?
+  /// What the guest is sent. For a template reply this holds the template's
+  /// body as the admin saw it, purely so the settings table can show what the
+  /// rule says — the text actually delivered is re-read from Meta at send
+  /// time (see lib/whatsapp-template-send.ts).
+  replyText                String
+  /// Cloud API numbers only — answer with this APPROVED Meta template instead
+  /// of free text. Name and language are set together, and identify the
+  /// template on the number's WABA; null on an ordinary free-text rule.
+  ///
+  /// Free text on a Cloud API line only reaches a guest inside Meta's 24-hour
+  /// service window. A trigger reply normally sits inside it (the guest just
+  /// wrote), but a template also carries the buttons and header image an
+  /// approved marketing reply needs, which free text cannot.
+  templateName             String?
+  templateLanguage         String?
+  /// One value per placeholder, in the order Meta numbers them. The token
+  /// "[name]" is substituted with the guest's first name when the reply is
+  /// sent — see lib/whatsapp-autoreply-template.ts.
+  templateParams           String[]       @default([])
+  /// The picture a header-image template carries above its text. Meta rejects
+  /// such a template outright without one, and an automatic rule has nobody to
+  /// ask at send time — so the image is chosen once, with the rule, and
+  /// uploaded to Meta on each reply (a Meta media id is good for one send).
+  /// Library-only, same rule as attachmentDocumentId below.
+  templateHeaderDocumentId String?
+  templateHeaderDocument   Document?      @relation("AutoReplyTemplateHeader", fields: [templateHeaderDocumentId], references: [id])
   /// Optional file sent with the reply. Library-only (no guest/enquiry
   /// scope) — one asset goes to every guest that triggers this rule, same
   /// rule as a broadcast attachment. See lib/attachment-access.ts.
-  attachmentDocumentId String?
-  attachmentDocument   Document? @relation(fields: [attachmentDocumentId], references: [id])
-  enabled     Boolean  @default(true)
+  attachmentDocumentId     String?
+  attachmentDocument       Document?      @relation("AutoReplyAttachment", fields: [attachmentDocumentId], references: [id])
+  enabled                  Boolean        @default(true)
   /// Optional daily active window, minutes-since-midnight IST (0–1439).
   /// Both null = active around the clock. from > to = overnight window
   /// (e.g. 1320→360 is 10pm–6am). Checked on top of `enabled`.
-  activeFromMin Int?
-  activeToMin   Int?
-  createdBy   String
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  activeFromMin            Int?
+  activeToMin              Int?
+  createdBy                String
+  createdAt                DateTime       @default(now())
+  updatedAt                DateTime       @updatedAt
 
   @@index([numberId, enabled])
 }
@@ -690,22 +795,22 @@ model EmailFooter {
 /// own address (the website form mailer posts as hello@) — replying to those
 /// would be an instant self-sustaining loop.
 model EmailAutoReply {
-  id          String   @id @default(uuid())
+  id                    String   @id @default(uuid())
   /// "sales" | "doctor" — which mailbox's inbound this rule watches.
-  mailboxId   String   @default("sales")
+  mailboxId             String   @default("sales")
   /// Case-insensitive substrings matched against the SUBJECT. Substrings
   /// rather than words so a URL or a phrase works without special handling.
-  subjectTerms String[] @default([])
+  subjectTerms          String[] @default([])
   /// The same, matched against the body.
-  bodyTerms    String[] @default([])
+  bodyTerms             String[] @default([])
   /// How several terms in one list combine: "any" (a synonym list) or "all"
   /// (every term must appear). Applies within each list; the two lists
   /// themselves always AND together, so a rule can require a subject word
   /// AND a link in the body. A rule with both lists empty is the catch-all.
-  termMatch    String   @default("any")
+  termMatch             String   @default("any")
   /// Null re-uses the incoming subject with a "Re: " prefix.
-  subject     String?
-  replyText   String
+  subject               String?
+  replyText             String
   /// Library documents sent with the reply. Several, unlike WhatsApp's single
   /// attachment: an email can reasonably carry a brochure and a rate card at
   /// once. Library-scoped only — one asset goes to every sender that triggers
@@ -714,14 +819,14 @@ model EmailAutoReply {
   /// Tag put on the lead when this rule matches, e.g. "Sample Itinerary EP".
   /// Applied on the match, not on a successful send, so the request is still
   /// recorded when the reply can't go out — a form with no email on it.
-  tagOnMatch  String?
-  enabled     Boolean  @default(true)
+  tagOnMatch            String?
+  enabled               Boolean  @default(true)
   /// Daily IST window, minutes since midnight. Same semantics as AutoReply.
-  activeFromMin Int?
-  activeToMin   Int?
-  createdBy   String
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  activeFromMin         Int?
+  activeToMin           Int?
+  createdBy             String
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
 
   @@index([mailboxId, enabled])
 }
@@ -732,19 +837,19 @@ model EmailAutoReply {
 /// independently — "price" should tag price-asked whether or not it also
 /// triggers a reply.
 model AutoTag {
-  id       String         @id @default(uuid())
-  numberId String
-  number   WhatsAppNumber @relation(fields: [numberId], references: [id], onDelete: Cascade)
+  id        String         @id @default(uuid())
+  numberId  String
+  number    WhatsAppNumber @relation(fields: [numberId], references: [id], onDelete: Cascade)
   /// Word or whole sentence. Matched case-insensitively anywhere in the
   /// message body, exactly like AutoReply.triggerWord — a sentence is just a
   /// longer needle, so no separate mode is needed.
   trigger   String
   /// Slugified, so it joins the same vocabulary the board and filters use.
   tag       String
-  enabled   Boolean  @default(true)
+  enabled   Boolean        @default(true)
   createdBy String
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
 
   @@index([numberId, enabled])
 }
@@ -761,20 +866,20 @@ model AutoTag {
 /// number while it runs is tagged as having come from it — no keyword, because
 /// people answer an ad with "hi".
 model ScheduledTag {
-  id       String         @id @default(uuid())
-  numberId String
-  number   WhatsAppNumber @relation(fields: [numberId], references: [id], onDelete: Cascade)
+  id        String         @id @default(uuid())
+  numberId  String
+  number    WhatsAppNumber @relation(fields: [numberId], references: [id], onDelete: Cascade)
   /// Slugified, joining the same vocabulary as every other lead tag.
-  tag      String
+  tag       String
   /// What the window is for, shown in the list ("Diwali post").
-  label    String?
+  label     String?
   /// The window, inclusive of both ends. Stored UTC like every timestamp.
-  startsAt DateTime
-  endsAt   DateTime
-  enabled  Boolean  @default(true)
+  startsAt  DateTime
+  endsAt    DateTime
+  enabled   Boolean        @default(true)
   createdBy String
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
 
   @@index([numberId, enabled])
 }
@@ -802,19 +907,19 @@ model EmailAutoTag {
 /// mailbox (hello@trewellness.in). Body/subject support the same {name}/
 /// {salutation} tokens as broadcasts. Managed from the Auto-Reply page.
 model WelcomeEmailSetting {
-  id        String   @id @default("singleton")
-  enabled   Boolean  @default(false)
-  subject   String
-  body      String
+  id                   String    @id @default("singleton")
+  enabled              Boolean   @default(false)
+  subject              String
+  body                 String
   /// Optional file attached to every welcome email — library-only, same
   /// reasoning as AutoReply.attachmentDocumentId.
   attachmentDocumentId String?
   attachmentDocument   Document? @relation(fields: [attachmentDocumentId], references: [id])
   /// Same daily IST window semantics as AutoReply.activeFromMin/ToMin.
-  activeFromMin Int?
-  activeToMin   Int?
-  updatedBy String
-  updatedAt DateTime @updatedAt
+  activeFromMin        Int?
+  activeToMin          Int?
+  updatedBy            String
+  updatedAt            DateTime  @updatedAt
 }
 
 // ---------------------------------------------------------------------------
@@ -822,21 +927,21 @@ model WelcomeEmailSetting {
 // ---------------------------------------------------------------------------
 
 model Task {
-  id         String     @id @default(uuid())
-  enquiryId  String
-  enquiry    Enquiry    @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
-  title      String
-  dueAt      DateTime?
-  status     TaskStatus @default(open)
+  id            String     @id @default(uuid())
+  enquiryId     String
+  enquiry       Enquiry    @relation(fields: [enquiryId], references: [id], onDelete: Cascade)
+  title         String
+  dueAt         DateTime?
+  status        TaskStatus @default(open)
   /// Distinguishes ordinary follow-ups from system-generated action-required
   /// tasks (doctor review, deletion approval) that need a real decision.
-  kind       TaskKind   @default(follow_up)
+  kind          TaskKind   @default(follow_up)
   /// Only meaningful for deletion_approval tasks: null = pending, true/false = decided.
-  approved   Boolean?
+  approved      Boolean?
   assignedToSub String?
-  createdBy  String
-  createdAt  DateTime   @default(now())
-  updatedAt  DateTime   @updatedAt
+  createdBy     String
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
 
   @@index([assignedToSub, status])
   @@index([dueAt])
@@ -924,15 +1029,15 @@ model StaffLeave {
 }
 
 model StaffProfile {
-  keycloakId  String   @id        // Keycloak `sub`
-  displayName String
+  keycloakId             String   @id // Keycloak `sub`
+  displayName            String
   /// E.164 phone, e.g. +919876543210 — required for click-to-call
-  phone       String?
-  isOnline    Boolean  @default(true)
+  phone                  String?
+  isOnline               Boolean  @default(true)
   /// Recurring days off, 0=Sunday … 6=Saturday, read in IST. Empty = works
   /// every day. Someone off today is skipped by lead assignment and by
   /// inbound call routing — see lib/staff-availability.ts.
-  weeklyOffDays Int[]  @default([])
+  weeklyOffDays          Int[]    @default([])
   /// WhatsApp lines this person may SEND from, as E.164 numbers. Empty means
   /// every line they would otherwise be offered — the behaviour before this
   /// existed. Keyed on the phone number, not WhatsAppNumber.id: re-pairing a
@@ -945,9 +1050,9 @@ model StaffProfile {
   /// synced from Keycloak by keycloak-admin.ts. Lets the inbound-call webhook
   /// filter reps by role without an unauthenticated Keycloak Admin API call
   /// on every ringing call.
-  role        String?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  role                   String?
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
 }
 
 // ---------------------------------------------------------------------------
@@ -1010,6 +1115,11 @@ model SheetCheckSource {
   /// Campaign label for leads pushed from this sheet. Blank derives it from
   /// the row, the same way the n8n workflow does.
   campaignLabel String?
+  /// Tags every lead pushed from this sheet carries, as staff would type them
+  /// ("Retarget Nov 26"). Mirrors what the n8n workflow stamps on the same
+  /// sheet's leads, so a lead the check repairs is tagged like the ones n8n
+  /// delivered. Slugified on the way in, like any other tag.
+  tags          String[]  @default([])
   enabled       Boolean   @default(true)
   /// Watermark for "since the last check": the highest sheet row seen and
   /// when. Only advanced by a real (not report-only) run.
@@ -1068,50 +1178,50 @@ model CresentReportSetting {
 /// One Cresent report send — scheduled or manual. Nothing is stored beyond
 /// this log: the report is rebuilt from the leads on demand.
 model CresentReport {
-  id         String    @id @default(uuid())
+  id            String    @id @default(uuid())
   /// First IST day covered — the Monday for a weekly send.
-  weekStart  DateTime  @db.Date
+  weekStart     DateTime  @db.Date
   /// Last IST day covered, inclusive. Null on sends from before custom
   /// ranges existed, which were always a whole week.
-  rangeEnd   DateTime? @db.Date
+  rangeEnd      DateTime? @db.Date
   /// Set only for the automatic Monday send, and unique, so a restart or a
   /// second instance can't email the same week twice. Null for manual sends.
   scheduledWeek DateTime? @unique @db.Date
-  tags       String[]  @default([])
-  rowCount   Int       @default(0)
-  emailedAt  DateTime?
-  emailedTo  String?
-  emailError String?
-  createdBy  String?
-  createdAt  DateTime  @default(now())
+  tags          String[]  @default([])
+  rowCount      Int       @default(0)
+  emailedAt     DateTime?
+  emailedTo     String?
+  emailError    String?
+  createdBy     String?
+  createdAt     DateTime  @default(now())
 
   @@index([weekStart])
 }
 
 model MarketingReport {
-  id         String   @id @default(uuid())
+  id          String    @id @default(uuid())
   /// The calendar DAY a SCHEDULED report covers (its leads' received date),
   /// not when it ran — a re-run for the same day replaces that file rather
   /// than adding a second. Null for a manually generated custom range, which
   /// must not take a calendar day's slot; Postgres allows many NULLs under a
   /// unique index, so the two kinds coexist.
-  reportDate DateTime? @unique @db.Date
+  reportDate  DateTime? @unique @db.Date
   /// The window actually covered, inclusive. Equal to the reportDate's own
   /// bounds for a daily report; the user's picked range for a custom one.
-  rangeStart DateTime
-  rangeEnd   DateTime
-  filename   String
-  storageKey String
-  rowCount   Int
-  sizeBytes  Int
-  generatedAt DateTime @default(now())
+  rangeStart  DateTime
+  rangeEnd    DateTime
+  filename    String
+  storageKey  String
+  rowCount    Int
+  sizeBytes   Int
+  generatedAt DateTime  @default(now())
   /// Null until it's been emailed — the scheduled run sets this, and so does
   /// the manual "email to CEO" button, so the page can show whether the CEO
   /// actually has it.
-  emailedAt  DateTime?
-  emailedTo  String?
+  emailedAt   DateTime?
+  emailedTo   String?
   /// Last send failure, kept so a silent bounce doesn't look like "not sent yet".
-  emailError String?
+  emailError  String?
 
   @@index([reportDate])
 }
@@ -1152,17 +1262,80 @@ enum LeadAssignmentStrategy {
 /// whatsapp/email, whichever rep call routing rings for calls). Only once an
 /// admin picks specific staff here does that channel's leads get restricted
 /// to them.
+/// Which roles may SEE the leads sitting in one board column.
+///
+/// The column itself is always rendered — staff asked for the pipeline to
+/// read the same shape for everyone, so a role that cannot see a column gets
+/// the column with its contents withheld rather than a board that is missing
+/// a step. Hiding the data is the point; hiding the column is not.
+///
+/// A stage with NO row here falls back to the code default (canViewLeadStage
+/// in lib/rbac.ts), so a stage added later is governed by the rules it was
+/// written with until an admin says otherwise.
+///
+/// Viewing only. Whether a role may WORK a lead at that stage stays with
+/// canWorkLeadStage — this can take sight away, never grant the power to
+/// change anything.
+/// Admin-editable "which roles may do this" settings, for capabilities that
+/// are a business choice rather than a security boundary.
+///
+/// Deliberately NOT the RBAC table. `can()` in lib/rbac.ts is synchronous and
+/// called from middleware, every route and the client; making the permission
+/// matrix itself database-backed would mean an async check in a hundred
+/// places. These are the handful of toggles worth changing without a deploy,
+/// read where they are needed and nowhere else.
+///
+/// A key with no row falls back to the default in lib/role-access.ts.
+/// A role's permission list, when an admin has changed it from the built-in
+/// one in lib/rbac.ts.
+///
+/// Stores the WHOLE effective list rather than a set of grant/revoke deltas:
+/// the page edits a matrix of ticks, and a row that says exactly what a role
+/// has is easier to reason about — and to undo — than a pile of diffs against
+/// a default that may itself change in a later release. No row = the built-in
+/// list, which is also what the reset button restores.
+///
+/// ADMIN is never stored here. An administrator who unticked users.manage
+/// would lock every administrator out of the page that could put it back,
+/// and no confirmation dialog makes that recoverable.
+model RolePermissionOverride {
+  /// An AppRole name — "MANAGER", "SALES", …
+  role        String   @id
+  permissions String[] @default([])
+  updatedBy   String?
+  updatedAt   DateTime @updatedAt
+}
+
+model RoleAccessSetting {
+  /// See ROLE_ACCESS_KEYS — e.g. "whatsapp.metaTemplates".
+  key       String   @id
+  /// AppRole names allowed. ADMIN is always allowed whether listed or not.
+  roles     String[] @default([])
+  updatedBy String?
+  updatedAt DateTime @updatedAt
+}
+
+model StageVisibilityRule {
+  stage     EnquiryStage @id
+  /// AppRole names ("MANAGER", "DOCTOR", …) allowed to see the cards.
+  /// ADMIN is always allowed whether or not it is listed — an admin who
+  /// unticked their own column could not reach the page to put it back.
+  roles     String[]     @default([])
+  updatedBy String?
+  updatedAt DateTime     @updatedAt
+}
+
 model LeadAssignmentSettings {
-  category     LeadAssignmentCategory @id
-  strategy     LeadAssignmentStrategy @default(round_robin)
-  eligibleSubs String[]               @default([])
+  category         LeadAssignmentCategory @id
+  strategy         LeadAssignmentStrategy @default(round_robin)
+  eligibleSubs     String[]               @default([])
   /// Only read for `medical_form`: whether a form arriving for a lead that
   /// ALREADY has an owner hands it over, or only new leads are routed here.
   /// A pre-arrival form means the guest is nearly here and the job becomes
   /// Front Office's, but taking a card off the rep mid-conversation is a
   /// decision for whoever sets the rule, not a default worth assuming.
-  reassignExisting Boolean            @default(false)
-  updatedAt    DateTime               @updatedAt
+  reassignExisting Boolean                @default(false)
+  updatedAt        DateTime               @updatedAt
 }
 
 /// Per-campaign override for who a freshly auto-created lead gets assigned
@@ -1242,28 +1415,28 @@ enum MessageTemplateChannel {
 }
 
 model MessageTemplate {
-  id        String                 @id @default(uuid())
-  channel   MessageTemplateChannel
-  name      String
+  id         String                 @id @default(uuid())
+  channel    MessageTemplateChannel
+  name       String
   /// Email only — null for whatsapp.
-  subject   String?
+  subject    String?
   /// {name} = the guest's first name; {rep_name}/{rep_phone} = the sending
   /// staff member's own name/phone (StaffProfile) — all resolved client-side
   /// at send time, never stored resolved.
-  body      String
+  body       String
   /// The folder this template is filed in. Null only for the moment between
   /// a folder being deleted and its templates being moved — the UI always
   /// files a new template somewhere, "Others" if nowhere else.
-  folderId  String?
-  folderRef MessageTemplateFolder? @relation(fields: [folderId], references: [id], onDelete: SetNull)
-  createdBy String?
+  folderId   String?
+  folderRef  MessageTemplateFolder? @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  createdBy  String?
   /// Hidden from every template picker and, by default, from the templates
   /// page. Kept rather than deleted so a seasonal or retired message can be
   /// brought back without being rewritten. Null = active.
   archivedAt DateTime?
   archivedBy String?
-  createdAt DateTime               @default(now())
-  updatedAt DateTime               @updatedAt
+  createdAt  DateTime               @default(now())
+  updatedAt  DateTime               @updatedAt
 
   @@index([channel])
   @@index([folderId])
@@ -1277,7 +1450,7 @@ model MessageTemplate {
 /// things in it, not the other way round — and so renaming one is a single
 /// write instead of an update across every template inside it.
 model MessageTemplateFolder {
-  id        String                 @id @default(uuid())
+  id        String                  @id @default(uuid())
   channel   MessageTemplateChannel
   name      String
   /// Null for a folder at the top level of its channel.
@@ -1286,10 +1459,56 @@ model MessageTemplateFolder {
   children  MessageTemplateFolder[] @relation("TemplateFolderTree")
   templates MessageTemplate[]
   createdBy String?
-  createdAt DateTime               @default(now())
-  updatedAt DateTime               @updatedAt
+  createdAt DateTime                @default(now())
+  updatedAt DateTime                @updatedAt
 
   @@index([channel, parentId])
+}
+
+/// A shared link staff can drop into a WhatsApp message or an email — a
+/// brochure page, a booking form, a map pin, a video.
+///
+/// Lives beside Resources' documents because it answers the same question
+/// ("what do I send them?"), but it is NOT a Document: there is no file, no
+/// storage, and no per-guest copy. It is channel-agnostic on purpose, unlike
+/// MessageTemplate — the same brochure URL is the same URL whether it goes
+/// out over email or WhatsApp, and splitting it per channel would mean
+/// maintaining the address twice.
+model ResourceLink {
+  id          String              @id @default(uuid())
+  name        String
+  /// Always absolute and http(s). Enforced on write by normalizeLinkUrl() —
+  /// a "javascript:" or "data:" URL stored here would be rendered into an
+  /// email as an anchor href, so the scheme check is a security boundary,
+  /// not tidiness.
+  url         String
+  description String?
+  folderId    String?
+  folderRef   ResourceLinkFolder? @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  createdBy   String?
+  /// Hidden from the pickers and, by default, from the Links tab. Kept
+  /// rather than deleted so a retired campaign page can come back without
+  /// being retyped — same reasoning as MessageTemplate.archivedAt.
+  archivedAt  DateTime?
+  archivedBy  String?
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+
+  @@index([folderId])
+  @@index([archivedAt])
+}
+
+/// A folder of links. Flat, unlike MessageTemplateFolder's tree: the link
+/// library is a fraction of the size of the template library, and nesting
+/// would bring the whole move/cycle/depth surface with it for grouping that
+/// one level already does.
+model ResourceLinkFolder {
+  id        String         @id @default(uuid())
+  name      String         @unique
+  links     ResourceLink[]
+  createdBy String?
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
 }
 
 // ---------------------------------------------------------------------------
@@ -1305,97 +1524,97 @@ enum BroadcastStatus {
 }
 
 model BroadcastJob {
-  id               String          @id @default(uuid())
-  status           BroadcastStatus @default(queued)
-  createdBySub     String
+  id                   String          @id @default(uuid())
+  status               BroadcastStatus @default(queued)
+  createdBySub         String
   /// Free-text body (Baileys numbers) — ignored when templateName is set.
-  message          String
-  imageDocumentId  String?
+  message              String
+  imageDocumentId      String?
   /// Cloud API numbers only — approved template name/language to send
   /// instead of free text, since a Cloud API number can't send arbitrary
   /// text to a broadcast recipient outside an open 24h window.
-  templateName       String?
-  templateLanguage   String?
+  templateName         String?
+  templateLanguage     String?
   /// The approved BODY text, captured when the job starts. Stored so each
   /// message can keep what the guest actually read: without it the thread
   /// shows "[template: rakhi_2026_1]", which tells a rep nothing about what
   /// was said. Meta owns the wording and can change or retire a template, so
   /// it is captured at send time rather than looked up later.
-  templateBody       String?
+  templateBody         String?
   /// Positional {{1}}, {{2}}, … BODY parameter templates — each may contain
   /// {name}/{salutation} tokens, personalized per recipient same as message.
-  templateBodyParams Json?
+  templateBodyParams   Json?
   /// Set only for a NAMED-parameter template (e.g. {{customer_name}}) —
   /// the placeholder names, parallel array to templateBodyParams. Null for
   /// a positional template, where Meta identifies params by array order
   /// instead and no parameter_name is sent.
-  templateParamNames Json?
+  templateParamNames   Json?
   /// Cloud API templates with an IMAGE/VIDEO/DOCUMENT HEADER only — the
   /// Meta-hosted media id for imageDocumentId, uploaded ONCE at broadcast
   /// start (not per-recipient) and reused for every send in this job, since
   /// the same header media goes out to everyone.
-  headerMediaId    String?
+  headerMediaId        String?
   /// MARKETING | UTILITY | AUTHENTICATION, resolved from Meta at creation
   /// time rather than taken from the client — it decides which send endpoint
   /// this job uses, so it has to be authoritative. Null for a Baileys
   /// (free-text) broadcast, or when the lookup couldn't be completed.
-  templateCategory String?
+  templateCategory     String?
   /// Whether this job actually went out over the Marketing Messages API
   /// (/marketing_messages) rather than the Cloud API (/messages). Recorded
   /// per job so delivery of the two paths can be compared after the fact —
   /// the env kill-switch can be flipped between jobs, so the flag's current
   /// value doesn't tell you how an old job was sent.
-  usedMarketingApi Boolean         @default(false)
+  usedMarketingApi     Boolean         @default(false)
   /// Tag applied to a lead when that guest REPLIES to this broadcast (see
   /// lib/reply-tag.ts). Stored slugified, same vocabulary as every other
   /// lead tag. Null = replies to this broadcast aren't tagged.
-  replyTag         String?
+  replyTag             String?
   /// Hold the job until this time. Null = start immediately. A job waiting on
   /// a future scheduledAt is deliberately NOT "active": it must not block
   /// other broadcasts for the days it sits there (see getActiveBroadcast).
-  scheduledAt      DateTime?
+  scheduledAt          DateTime?
   /// Set when this job is the follow-up to an earlier campaign. Its recipient
   /// list is then resolved WHEN IT STARTS, not now — anyone who replies or
   /// calls in the meantime must drop out of it (see lib/broadcast-followup.ts).
-  followUpOfJobId  String?
+  followUpOfJobId      String?
   /// Narrows the follow-up to guests whose reply CONTAINED this text — i.e.
   /// the ones who tapped a specific template button ("Enquire Now" / "See
   /// details"). Null = anyone who engaged at all, however they did it.
-  followUpTrigger  String?
+  followUpTrigger      String?
   /// Don't message anyone we've contacted more recently than this many hours,
   /// so a live conversation is never interrupted. Null = 24. In ROLLING mode
   /// this doubles as the per-guest delay, because "we spoke last and it has
   /// been N hours" IS "N hours after our last message to them".
-  followUpQuietHours Int?
+  followUpQuietHours   Int?
   /// Set to run this follow-up on each GUEST's own clock instead of sending
   /// one batch: the job re-checks on a timer and messages each person once,
   /// as soon as they individually cross followUpQuietHours. This value is when
   /// to stop — without it the job would chase new arrivals forever.
   followUpRollingUntil DateTime?
-  followUpOf       BroadcastJob?  @relation("BroadcastFollowUp", fields: [followUpOfJobId], references: [id])
-  followUps        BroadcastJob[] @relation("BroadcastFollowUp")
+  followUpOf           BroadcastJob?   @relation("BroadcastFollowUp", fields: [followUpOfJobId], references: [id])
+  followUps            BroadcastJob[]  @relation("BroadcastFollowUp")
   /// WhatsAppNumber.id to send from — null falls back to the org default number.
-  numberId         String?
+  numberId             String?
   /// seconds between sends — default 3s ≈ 20/minute
-  delaySec         Int             @default(3)
+  delaySec             Int             @default(3)
   /// filtered guest-list snapshot at creation time (doesn't drift if filters change later)
-  guestIds         String[]
-  totalCount       Int
-  sentCount        Int             @default(0)
-  failedCount      Int             @default(0)
+  guestIds             String[]
+  totalCount           Int
+  sentCount            Int             @default(0)
+  failedCount          Int             @default(0)
   /// index into guestIds already processed
-  cursor           Int             @default(0)
+  cursor               Int             @default(0)
   /// [{ guestId, error }] for the small results summary
-  errors           Json            @default("[]")
-  lastSentAt       DateTime?
-  createdAt        DateTime        @default(now())
-  completedAt      DateTime?
+  errors               Json            @default("[]")
+  lastSentAt           DateTime?
+  createdAt            DateTime        @default(now())
+  completedAt          DateTime?
   /// Soft delete from the Broadcast Status page — hides the trigger from
   /// that list only. The Message rows it sent (and the guest-level
   /// conversation threads they're part of) are never touched by this.
-  deletedAt        DateTime?
+  deletedAt            DateTime?
 
-  messages         Message[]
+  messages Message[]
 
   @@index([status])
   @@index([scheduledAt])
@@ -1406,60 +1625,60 @@ model BroadcastJob {
 // ---------------------------------------------------------------------------
 
 model Call {
-  id            String        @id @default(uuid())
-  direction     CallDirection
-  status        CallStatus    @default(initiated)
+  id        String        @id @default(uuid())
+  direction CallDirection
+  status    CallStatus    @default(initiated)
   /// Plivo CallUUID assigned once the call is created on Plivo's side
-  callUUID      String?       @unique
+  callUUID  String?       @unique
 
-  guestId       String?
-  guest         Guest?        @relation(fields: [guestId], references: [id])
-  enquiryId     String?
-  enquiry       Enquiry?      @relation(fields: [enquiryId], references: [id])
+  guestId   String?
+  guest     Guest?   @relation(fields: [guestId], references: [id])
+  enquiryId String?
+  enquiry   Enquiry? @relation(fields: [enquiryId], references: [id])
 
   repKeycloakId String?
   repName       String?
   repPhone      String?
   customerPhone String
 
-  startedAt     DateTime      @default(now())
-  answeredAt    DateTime?
-  endedAt       DateTime?
-  durationSec   Int           @default(0)
+  startedAt   DateTime  @default(now())
+  answeredAt  DateTime?
+  endedAt     DateTime?
+  durationSec Int       @default(0)
 
   /// Plivo recording URL — proxy via /api/calls/:id/recording (needs Basic auth)
   recordingUrl    String?
   recordingDurSec Int?
 
-  tags          String[]      @default([])
-  notes         String?
+  tags  String[] @default([])
+  notes String?
 
   /// AI call analysis (populated by the background pipeline)
   /// native-script transcript, reconciled across candidate languages (see ASR_LANGUAGES)
-  transcript         String?
+  transcript          String?
   /// English translation of `transcript`, used as the input for scoring/coaching
-  transcriptEnglish  String?
+  transcriptEnglish   String?
   /// detected spoken language code (e.g. "te", "hi") or "mixed"
-  transcriptLanguage String?
+  transcriptLanguage  String?
   /// Transcription attempts so far, and when the last one started. A
   /// telephony recording that will never decode must stop being re-queued:
   /// without a cap the retry pass re-decodes it every tick forever and
   /// starves every other call — see lib/ai/call-analysis-queue.ts.
-  transcriptAttempts  Int      @default(0)
+  transcriptAttempts  Int       @default(0)
   transcriptAttemptAt DateTime?
   /// Why there is no transcript ("call wasn't answered", "no speech was
   /// recognised"), so the Calls tab can say so instead of showing a blank.
-  transcriptError    String?
-  aiSummary     String?
+  transcriptError     String?
+  aiSummary           String?
   /// overall call quality 0–100
-  aiScore       Int?
-  aiTags        String[]      @default([])
+  aiScore             Int?
+  aiTags              String[]  @default([])
   /// coaching suggestions: { hookLine, explanation, professionalism, … }
-  aiSuggestions Json?
-  aiAnalyzedAt  DateTime?
+  aiSuggestions       Json?
+  aiAnalyzedAt        DateTime?
 
-  createdAt     DateTime      @default(now())
-  updatedAt     DateTime      @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   aiDecisions AiDecision[]
 
@@ -1506,31 +1725,31 @@ enum AiDecisionKind {
 /// history with it. Every row id that moved is written down here, so the move
 /// is reversible rather than merely careful.
 model LeadMerge {
-  id              String   @id @default(uuid())
+  id                    String    @id @default(uuid())
   /// The lead that survived, and the one folded into it (now soft-deleted).
-  targetEnquiryId String
-  sourceEnquiryId String
-  targetGuestId   String
-  sourceGuestId   String
+  targetEnquiryId       String
+  sourceEnquiryId       String
+  targetGuestId         String
+  sourceGuestId         String
   /// The ids moved, per table, so an undo puts each row back where it was.
-  movedMessageIds  String[] @default([])
-  movedCallIds     String[] @default([])
-  movedNoteIds     String[] @default([])
-  movedTaskIds     String[] @default([])
-  movedDocumentIds String[] @default([])
-  movedActivityIds String[] @default([])
-  movedAiDecisionIds String[] @default([])
-  movedMembershipIds String[] @default([])
-  movedHealthProfileIds String[] @default([])
+  movedMessageIds       String[]  @default([])
+  movedCallIds          String[]  @default([])
+  movedNoteIds          String[]  @default([])
+  movedTaskIds          String[]  @default([])
+  movedDocumentIds      String[]  @default([])
+  movedActivityIds      String[]  @default([])
+  movedAiDecisionIds    String[]  @default([])
+  movedMembershipIds    String[]  @default([])
+  movedHealthProfileIds String[]  @default([])
   /// Guest fields copied onto the survivor (phone/email/…), with what the
   /// source held, so an undo can hand them back.
-  guestFieldsMoved Json     @default("{}")
+  guestFieldsMoved      Json      @default("{}")
   /// Set when the merge has been undone; the record is kept either way.
-  undoneAt        DateTime?
-  undoneBySub     String?
-  mergedBySub     String
-  mergedByName    String?
-  createdAt       DateTime @default(now())
+  undoneAt              DateTime?
+  undoneBySub           String?
+  mergedBySub           String
+  mergedByName          String?
+  createdAt             DateTime  @default(now())
 
   @@index([targetEnquiryId])
   @@index([sourceEnquiryId])
@@ -1538,24 +1757,24 @@ model LeadMerge {
 
 /// Append-only. No DELETE for the app role, same posture as Activity.
 model AiDecision {
-  id        String         @id @default(uuid())
-  kind      AiDecisionKind
+  id   String         @id @default(uuid())
+  kind AiDecisionKind
 
   callId    String?
-  call      Call?          @relation(fields: [callId], references: [id])
+  call      Call?    @relation(fields: [callId], references: [id])
   enquiryId String?
-  enquiry   Enquiry?       @relation(fields: [enquiryId], references: [id])
+  enquiry   Enquiry? @relation(fields: [enquiryId], references: [id])
   guestId   String?
-  guest     Guest?         @relation(fields: [guestId], references: [id])
+  guest     Guest?   @relation(fields: [guestId], references: [id])
 
-  provider  String // e.g. "ollama"
-  model     String // e.g. "gemma4:latest" — pipeline behavior changes with the model, so this is captured per-decision
+  provider     String // e.g. "ollama"
+  model        String // e.g. "gemma4:latest" — pipeline behavior changes with the model, so this is captured per-decision
   promptSystem String @db.Text
   promptUser   String @db.Text
   /// the parsed, structured decision (score/tags/suggestions/etc.) — null on failure
-  output    Json?
+  output       Json?
 
-  success      Boolean  @default(true)
+  success      Boolean @default(true)
   errorMessage String?
   durationMs   Int?
 
@@ -1569,4 +1788,597 @@ model AiDecision {
   @@index([callId])
   @@index([enquiryId])
   @@index([guestId])
+}
+
+// ---------------------------------------------------------------------------
+// Attendance — a local mirror of TeamOffice (etimeoffice.com), the service the
+// team already clocks in and out on.
+//
+// These tables are a CACHE, not a system of record: TeamOffice owns the truth
+// and a sync overwrites what is here. They exist so the CRM can show
+// attendance when TeamOffice is slow or unreachable — every read says which
+// of the two it came from, and a page served from here tells the reader the
+// numbers may be behind (see lib/attendance/freshness.ts).
+//
+// The primary keys are TeamOffice's own ids rather than uuids we mint. The
+// upstream identity IS the identity: a department is "3" there and resyncing
+// has to land on the same row, which a local uuid would make an extra lookup
+// to guarantee. Salary, leave, holidays and approvals are deliberately not
+// modelled — out of scope and the sensitive half of that system.
+// ---------------------------------------------------------------------------
+
+model AttendanceCompany {
+  /// TeamOffice CompID.
+  id       Int      @id
+  name     String
+  address  String?
+  phone    String?
+  email    String?
+  syncedAt DateTime @default(now())
+
+  employees AttendanceEmployee[]
+}
+
+model AttendanceDepartment {
+  /// TeamOffice DeptID.
+  id       Int      @id
+  name     String
+  syncedAt DateTime @default(now())
+
+  employees AttendanceEmployee[]
+}
+
+model AttendanceDesignation {
+  /// TeamOffice DesgID.
+  id       Int      @id
+  name     String
+  syncedAt DateTime @default(now())
+
+  employees AttendanceEmployee[]
+}
+
+/// One row per person on the attendance system's roster.
+model AttendanceEmployee {
+  /// TeamOffice Empcode — "0042", zero-padded, and the key every other
+  /// TeamOffice record joins on. Kept as the string they issue rather than an
+  /// int: the padding is part of the code in their exports and their API.
+  empCode  String  @id
+  enrollNo String?
+  name     String
+  /// Active / De Active on their side. A leaver stays here with active=false
+  /// rather than being deleted, so historical attendance still has a name.
+  active   Boolean @default(true)
+
+  companyId     Int?
+  company       AttendanceCompany?     @relation(fields: [companyId], references: [id])
+  departmentId  Int?
+  department    AttendanceDepartment?  @relation(fields: [departmentId], references: [id])
+  designationId Int?
+  designation   AttendanceDesignation? @relation(fields: [designationId], references: [id])
+  category      String?
+
+  /// Works without using the punch devices. A day with no punch then says
+  /// nothing about them, so it is shown as unknown rather than absent. Set in
+  /// the CRM; no sync writes it.
+  doesNotPunch Boolean @default(false)
+
+  mobile     String?
+  email      String?
+  /// Shift code ("G", "1", …) and the weekly-off day numbers, as configured
+  /// upstream. Shown on the employee page to explain why a day is a week off
+  /// rather than an absence.
+  shift      String?
+  weeklyOff1 String?
+  weeklyOff2 String?
+
+  dateOfJoining   DateTime?
+  dateOfBirth     DateTime?
+  dateOfRelieving DateTime?
+
+  /// Everything the upstream record carried that has no column here, kept so
+  /// a field we did not anticipate is not lost between syncs.
+  raw      Json?
+  syncedAt DateTime @default(now())
+
+  days AttendanceDay[]
+
+  @@index([active])
+  @@index([departmentId])
+  @@index([name])
+}
+
+/// What one person did on one day. The grain TeamOffice reports on, and what
+/// every count on the attendance dashboard is derived from.
+model AttendanceDay {
+  id       String             @id @default(uuid())
+  empCode  String
+  employee AttendanceEmployee @relation(fields: [empCode], references: [empCode], onDelete: Cascade)
+
+  /// Midnight UTC of the attendance date. Date-only in meaning: TeamOffice
+  /// reports a day, not an instant, and storing it as a timestamp keeps
+  /// Prisma's date handling consistent with the rest of the schema.
+  date DateTime
+
+  /// Normalised by lib/attendance/status.ts from whatever the upstream status
+  /// string is ("P", "Present", "A", "WO", …) — see AttendanceStatus.
+  status AttendanceStatus
+
+  /// First in / last out as reported. Null for an absence, and null for a
+  /// mis-punch where only one of the two was recorded.
+  inAt  DateTime?
+  outAt DateTime?
+
+  /// TeamOffice's own verdict that the first punch was after the shift start.
+  /// A flag rather than minutes because the web portal's Late list says only
+  /// that; lateMinutes is filled when the REST API supplies it.
+  late Boolean @default(false)
+
+  /// Left before the shift ended — the "EO" in the monthly report's remark.
+  /// Only the report says so; today's dashboard sync cannot, so it stays false
+  /// until the day's row is rewritten from the report the next morning.
+  earlyOut Boolean @default(false)
+
+  /// Minutes, as TeamOffice computes them against the employee's shift. Kept
+  /// as minutes rather than "HH:MM" strings so they can be summed.
+  workedMinutes   Int?
+  lateMinutes     Int?
+  earlyOutMinutes Int?
+  overtimeMinutes Int?
+
+  /// The upstream status string exactly as received, before normalising. The
+  /// one field to look at when a status maps to `unknown`.
+  rawStatus String?
+  raw       Json?
+  syncedAt  DateTime @default(now())
+
+  /// One row per person per day — the natural key, and what makes a resync an
+  /// upsert rather than a duplicate.
+  @@unique([empCode, date])
+  @@index([date])
+  @@index([status, date])
+}
+
+/// The states a day can be in, normalised across TeamOffice's spellings.
+enum AttendanceStatus {
+  present
+  absent
+  /// Present but short of a full day by the upstream policy.
+  half_day
+  weekly_off
+  holiday
+  on_leave
+  /// Punched in but never out, or the reverse — present in the building,
+  /// uncountable as a full day.
+  mis_punch
+  /// Received a status string we have no mapping for. Deliberately its own
+  /// state rather than being folded into absent: counting an unrecognised
+  /// code as an absence would quietly invent absences.
+  unknown
+}
+
+/// One attempt at syncing from TeamOffice, successful or not.
+///
+/// This is what makes "the data might be stale" answerable rather than a
+/// guess: the attendance pages read the last successful run to date-stamp
+/// what they are showing, and the last failed one to explain why.
+model AttendanceSyncRun {
+  id         String    @id @default(uuid())
+  startedAt  DateTime  @default(now())
+  finishedAt DateTime?
+  ok         Boolean   @default(false)
+
+  /// Which path the data came in by — "api" (api.etimeoffice.com) or
+  /// "excel" (a roster imported from their Excel export).
+  transport String
+
+  /// What was asked for, e.g. "days 2026-10-23..2026-10-30" — so a partial
+  /// backfill is distinguishable from the hourly tick in the log.
+  scope String?
+
+  employeesUpserted Int @default(0)
+  daysUpserted      Int @default(0)
+
+  /// Null on success. The message is shown to admins on the attendance page
+  /// when the most recent run failed, so it has to be readable.
+  error      String?
+  durationMs Int?
+
+  @@index([startedAt])
+  @@index([ok, startedAt])
+}
+
+// ---------------------------------------------------------------------------
+// Rooms, stays and invoices
+//
+// Money here is in PAISE (integer). The lead's own booking fields predate this
+// and are whole rupees; a stay writes them back as rupees, rounded.
+// ---------------------------------------------------------------------------
+
+/// What a room is available for. `ready` is the only state a stay can be
+/// booked into; the rest are the housekeeping reasons it is not.
+enum RoomStatus {
+  ready
+  blocked
+  maintenance
+  notready
+}
+
+enum StayStatus {
+  booked
+  checked_in
+  checked_out
+  cancelled
+}
+
+/// Whose car does the guest arrive or leave in.
+enum TransportMode {
+  self
+  tre
+}
+
+model Room {
+  /// The number painted on the door — A1…C6, D1, D2. The key, because every
+  /// screen and every invoice refers to a room by it.
+  code      String       @id
+  category  RoomCategory
+  wing      String
+  sortOrder Int
+  status    RoomStatus   @default(ready)
+  note      String?
+  hkNote    String?
+  updatedAt DateTime     @updatedAt
+  stays     Stay[]
+}
+
+model Stay {
+  id        String   @id @default(uuid())
+  guestId   String
+  guest     Guest    @relation("StayGuest", fields: [guestId], references: [id])
+  /// The lead this stay belongs to. A booking is only ever made from a lead
+  /// that has reached Booking Confirmed, and it is what check-in moves on — so
+  /// it is always set for those. Null only on a `recordOnly` stay: someone who
+  /// stayed before the CRM held their lead.
+  enquiryId String?
+  enquiry   Enquiry? @relation(fields: [enquiryId], references: [id])
+  roomCode  String
+  room      Room     @relation(fields: [roomCode], references: [code])
+
+  occupancy        Occupancy
+  /// Second occupant of a double room. Free text, like Enquiry.companionName.
+  companionName    String?
+  companionGender  String?
+  /// The second occupant as a guest record of their own, linked to the
+  /// original guest through this stay. Set whenever a double room names one.
+  companionGuestId String?
+  companionGuest   Guest?    @relation("StayCompanion", fields: [companionGuestId], references: [id], onDelete: SetNull)
+
+  /// The room's booked period: first arrival to last departure. What the room
+  /// is held and billed for.
+  checkIn   DateTime
+  checkOut  DateTime
+  /// A person's own booked times, where they differ from the room's. Null means
+  /// the room's.
+  guestCheckIn      DateTime?
+  guestCheckOut     DateTime?
+  companionCheckIn  DateTime?
+  companionCheckOut DateTime?
+  /// When each person actually came and went. checkedInAt and checkedOutAt
+  /// below are the stay's: the first arrival, and the departure that closed it.
+  guestArrivedAt     DateTime?
+  guestLeftAt        DateTime?
+  companionArrivedAt DateTime?
+  companionLeftAt    DateTime?
+  /// Where the booking came from, as the front office writes it.
+  reference String   @default("Direct")
+  /// Dates pencilled in but not firm. The lead is Booking Confirmed either way.
+  tentative Boolean  @default(false)
+
+  pickupMode     TransportMode @default(self)
+  pickupAt       DateTime?
+  pickupLocation String?
+  dropMode       TransportMode @default(self)
+  dropAt         DateTime?
+  dropLocation   String?
+
+  ratePerNightPaise Int
+  /// Taken off room + extras, before GST.
+  discountPct       Float   @default(0)
+  /// The old rupee discount. No longer read or written.
+  discountPaise     Int     @default(0)
+  /// Extra invoice lines — [{ "description": "...", "amountPaise": 123, "quantity": 3 }].
+  /// amountPaise is per unit; quantity is optional and means 1 when absent
+  /// (lines written before quantities existed hold their whole amount).
+  extras            Json    @default("[]")
+  note              String?
+
+  /// A past stay entered as a record of who stayed where. No invoice, no
+  /// payments, no client email, and it never touches the lead.
+  recordOnly Boolean @default(false)
+
+  status       StayStatus @default(booked)
+  checkedInAt  DateTime?
+  checkedOutAt DateTime?
+  cancelledAt  DateTime?
+  cancelReason String?
+
+  /// Allocated the first time the invoice is generated, then fixed for life.
+  invoiceNumber   String?   @unique
+  invoiceIssuedAt DateTime?
+
+  /// Bumped on every change a client would care about. notifiedRevision is the
+  /// last one the client was told about — the gap between them is "unsent".
+  revision         Int       @default(1)
+  notifiedRevision Int       @default(0)
+  lastNotifiedAt   DateTime?
+
+  createdBySub  String
+  createdByName String
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  payments      StayPayment[]
+  changes       StayChange[]
+  notifications StayNotification[]
+  clinicalForms ClinicalForm[]
+  visitRecords  VisitRecord[]
+
+  @@index([roomCode, status])
+  @@index([guestId])
+  @@index([companionGuestId])
+  @@index([enquiryId])
+  @@index([checkIn])
+  @@index([status, checkIn])
+}
+
+model StayPayment {
+  id             String   @id @default(uuid())
+  stayId         String
+  stay           Stay     @relation(fields: [stayId], references: [id], onDelete: Cascade)
+  amountPaise    Int
+  paidAt         DateTime
+  method         String
+  reference      String?
+  note           String?
+  recordedBySub  String
+  recordedByName String
+  createdAt      DateTime @default(now())
+
+  @@index([stayId])
+}
+
+/// One row per client-visible revision of a stay — what changed, in words.
+/// The "send update" email is the rows after notifiedRevision.
+model StayChange {
+  id        String   @id @default(uuid())
+  stayId    String
+  stay      Stay     @relation(fields: [stayId], references: [id], onDelete: Cascade)
+  revision  Int
+  summary   String[]
+  actorSub  String
+  actorName String
+  createdAt DateTime @default(now())
+
+  @@index([stayId, revision])
+}
+
+/// Every email sent to the client about a stay. Sending is always a person
+/// pressing a button; this is the record that they did.
+model StayNotification {
+  id         String   @id @default(uuid())
+  stayId     String
+  stay       Stay     @relation(fields: [stayId], references: [id], onDelete: Cascade)
+  /// confirmation | update | cancellation
+  kind       String
+  revision   Int
+  toEmail    String
+  subject    String
+  messageId  String?
+  changes    String[]
+  sentBySub  String
+  sentByName String
+  sentAt     DateTime @default(now())
+
+  @@index([stayId, sentAt])
+}
+
+/// One row, id "default". Who the invoice is from, and how numbers are issued.
+model BillingSettings {
+  id            String   @id @default("default")
+  legalName     String   @default("")
+  addressLines  String   @default("")
+  gstin         String   @default("")
+  stateName     String   @default("")
+  /// SAC for accommodation services.
+  sacCode       String   @default("996311")
+  gstRatePct    Int      @default(18)
+  bankDetails   String   @default("")
+  invoicePrefix String   @default("TRE")
+  /// Financial year (e.g. "2026-27") the counter below belongs to; it starts
+  /// again at 1 when the year turns.
+  invoiceSeqFy  String   @default("")
+  invoiceSeq    Int      @default(0)
+  footerNote    String   @default("")
+  updatedAt     DateTime @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// In-stay clinical forms (admission, therapy chart, consents, discharge …)
+// ---------------------------------------------------------------------------
+
+/// The pre-booking screening form a guest sends BEFORE arriving is a
+/// HealthProfile ("pre-arrival record"). These are the forms filled after
+/// arrival and during the stay, mostly by doctors. What each formType asks is
+/// declared in lib/clinical-forms/definitions.ts.
+enum ClinicalFormStatus {
+  draft
+  completed
+}
+
+/// "software" was filled in on screen; "scan" is a handwritten paper form
+/// filed as an attachment, mostly for stays from before the CRM held these.
+enum ClinicalFormSource {
+  software
+  scan
+}
+
+/// One filled form (or one sheet of a repeating one). A guest has any number,
+/// including several of the same type.
+model ClinicalForm {
+  id            String             @id @default(uuid())
+  guestId       String
+  guest         Guest              @relation(fields: [guestId], references: [id], onDelete: Cascade)
+  /// The stay it was filled during, when the CRM holds one.
+  stayId        String?
+  stay          Stay?              @relation(fields: [stayId], references: [id], onDelete: SetNull)
+  formType      String
+  /// The date on the form — what the list sorts and labels by.
+  formDate      DateTime           @db.Date
+  status        ClinicalFormStatus @default(draft)
+  source        ClinicalFormSource @default(software)
+  /// The definition version the answers were written against.
+  schemaVersion Int                @default(1)
+  encryptedData Bytes // AES-256-GCM ciphertext of the answers (lib/crypto.ts)
+  iv            Bytes
+  authTag       Bytes
+
+  createdBySub    String
+  createdByName   String
+  updatedBySub    String
+  updatedByName   String
+  completedAt     DateTime?
+  completedByName String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  revisions   ClinicalFormRevision[]
+  attachments Document[]
+
+  @@index([guestId, formType])
+  @@index([stayId])
+}
+
+/// The answers as they stood before a change to a completed form. A medical
+/// record is corrected, never silently overwritten.
+model ClinicalFormRevision {
+  id            String       @id @default(uuid())
+  formId        String
+  form          ClinicalForm @relation(fields: [formId], references: [id], onDelete: Cascade)
+  encryptedData Bytes
+  iv            Bytes
+  authTag       Bytes
+  savedBySub    String
+  savedByName   String
+  createdAt     DateTime     @default(now())
+
+  @@index([formId, createdAt])
+}
+
+/// Running numbers that must never repeat — see lib/uhid.ts.
+model IdCounter {
+  key   String @id
+  value Int    @default(0)
+}
+
+// ---------------------------------------------------------------------------
+// Analytics dashboards
+// ---------------------------------------------------------------------------
+
+/// A saved dashboard, shared by everyone who can open Analytics. Widgets are
+/// stored as validated JSON (lib/analytics/schema.ts) — a description of a
+/// question, never SQL.
+model AnalyticsDashboard {
+  id            String   @id @default(uuid())
+  name          String
+  description   String?
+  widgets       Json     @default("[]")
+  sortOrder     Int      @default(0)
+  createdBySub  String
+  createdByName String
+  updatedByName String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
+
+// ---------------------------------------------------------------------------
+// Visit history — the retreat's "GUEST LISTS" spreadsheet
+// ---------------------------------------------------------------------------
+
+enum VisitPaymentType {
+  paid
+  complimentary
+  gift_voucher
+  unknown
+}
+
+/// One person's one visit, as the front office's spreadsheet recorded it
+/// (its STAY and PAID STAY tabs). History for analytics and for a guest's
+/// past-visits list.
+///
+/// Deliberately NOT a Stay: the sheet has no rooms or money, and a Stay must
+/// have a room and drives billing, room occupancy and the lead's stage. A
+/// visit record drives nothing, and a row with no matching guest is still
+/// kept (guestId null).
+model VisitRecord {
+  id            String           @id @default(uuid())
+  /// Stable identity of the sheet row, so re-importing updates rather than
+  /// duplicates.
+  sourceKey     String           @unique
+  /// Which tabs list this visit, and on which spreadsheet rows.
+  staySheetRow  Int?
+  paidSheetRow  Int?
+  arrivalDate   DateTime?        @db.Date
+  departureDate DateTime?        @db.Date
+  nights        Int?
+  /// A day tour: came and left the same day.
+  dayVisit      Boolean          @default(false)
+  /// The sheet notes the guest never came.
+  didNotArrive  Boolean          @default(false)
+  guestName     String
+  /// Normalised to +<country><number>; null when the sheet has no usable one.
+  phone         String?
+  email         String?
+  nationality   String?
+  /// "single" | "double" | "triple" | "day_tour" — null when not stated.
+  occupancy     String?
+  /// Rows sharing one merged occupancy cell on the sheet: they roomed together.
+  partyKey      String?
+  paymentType   VisitPaymentType @default(unknown)
+  /// Age at the time of the visit, as written.
+  age           Int?
+  /// Somebody typed that age in the CRM, so it is shown instead of one worked
+  /// out from the guest's date of birth (lib/visit-person.ts).
+  ageCorrected  Boolean          @default(false)
+  /// Reference, comments, where they are from, retargeting potential, other
+  /// properties visited — free text, shown as "Additional details".
+  details       Json             @default("{}")
+  /// What the importer could not take at face value (dates that disagree with
+  /// the nights column, an unreadable phone, tabs that contradict each other).
+  issues        String[]         @default([])
+  guestId       String?
+  guest         Guest?           @relation(fields: [guestId], references: [id], onDelete: SetNull)
+  /// "phone" | "email" | "booking" — how guestId was found.
+  matchedBy     String?
+  /// Which room, when it is known: copied from the room booking, or typed on
+  /// the Visit History page.
+  roomCode      String?
+  roomCategory  RoomCategory?
+  /// The room booking this row mirrors (lib/stay-visits.ts), and which of its
+  /// two people it is: "guest" | "companion".
+  stayId        String?
+  stay          Stay?            @relation(fields: [stayId], references: [id], onDelete: SetNull)
+  stayRole      String?
+  /// What a row from the guest list said before a booking took it over; put
+  /// back if that booking is cancelled or deleted.
+  beforeStay    Json?
+  /// Set when somebody corrects the row in the CRM; the sheet import then
+  /// leaves it alone.
+  editedAt      DateTime?
+  editedByName  String?
+  importedAt    DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+
+  @@unique([stayId, stayRole])
+  @@index([guestId])
+  @@index([arrivalDate])
+  @@index([phone])
 }

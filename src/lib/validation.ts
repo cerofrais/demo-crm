@@ -2,6 +2,9 @@ import { z } from "zod";
 import { STAGE_IDS } from "./kanban";
 import { CRM_ROLES } from "./keycloak-roles";
 import { DOC_CATEGORIES } from "./rbac";
+import { CURRENCIES } from "./currency";
+import { parseSourceKey } from "./lead-source";
+import { cardGender } from "./form-person";
 
 // ---------------------------------------------------------------------------
 // Phone validation — international E.164 (accepts all countries, not just +91).
@@ -29,6 +32,10 @@ export const INDIAN_PHONE_MSG = PHONE_MSG;
 /** @deprecated use validatePhone */
 export const validateIndianPhone = validatePhone;
 
+/** "Female", "F" and the like are read as the choice they are; anything else is judged as sent. */
+const genderChoice = <T extends z.ZodTypeAny>(schema: T) =>
+  z.preprocess((v) => (typeof v === "string" ? cardGender(v) ?? v : v), schema);
+
 const SOURCES = [
   "website_form",
   "whatsapp",
@@ -37,19 +44,30 @@ const SOURCES = [
   "referral",
   "walk_in",
   "phone",
-  "google_sheets",
+  "add_on",
+  "google_search",
   "other",
 ] as const;
 
 export const createEnquirySchema = z.object({
   fullName: z.string().min(1, "Name is required"),
-  phone: z.string().regex(PHONE_RE, PHONE_MSG),
+  // Optional, but see the refine below: a lead needs SOME way to be reached.
+  // Email-only leads already arrive this way through the inbound mailbox and
+  // the website form; the manual dialog was the one path that insisted on a
+  // phone, so a rep with nothing but an address could not open a card.
+  phone: z
+    .string()
+    .regex(PHONE_RE, PHONE_MSG)
+    .optional()
+    .or(z.literal(""))
+    .transform((v) => v || undefined),
   email: z.string().email().optional().or(z.literal("")).transform((v) => v || undefined),
   city: z.string().optional(),
   /** Where the guest works and what they do — free text, both optional. */
   businessName: z.string().optional(),
   businessRole: z.string().optional(),
-  gender: z.enum(["male", "female", "other"]).optional(),
+  // Webhooks send this too: a spelling we cannot read is dropped, never a reason to lose the lead.
+  gender: z.preprocess((v) => (typeof v === "string" ? cardGender(v) : v), z.enum(["male", "female", "other"]).optional()),
   /** Approximate — derived from a self-reported "Age" form field, not a real
    *  birth date. Only ever used to backfill a guest that has none yet. */
   dateOfBirth: z.coerce.date().nullable().optional(),
@@ -64,6 +82,11 @@ export const createEnquirySchema = z.object({
   /** Check-in date the guest asked for. ISO yyyy-mm-dd or a full timestamp. */
   preferredCheckIn: z.coerce.date().nullable().optional(),
   note: z.string().optional(),
+}).refine((v) => Boolean(v.phone || v.email), {
+  // A card with neither cannot be called, mailed or matched to the guest when
+  // they come back — it is a note, not a lead.
+  message: "Add a phone number or an email address",
+  path: ["phone"],
 });
 export type CreateEnquiryInput = z.infer<typeof createEnquirySchema>;
 
@@ -78,7 +101,7 @@ export const createGuestSchema = z
     city: z.string().optional(),
     businessName: z.string().optional(),
     businessRole: z.string().optional(),
-    gender: z.enum(["male", "female", "other"]).optional(),
+    gender: genderChoice(z.enum(["male", "female", "other"]).optional()),
     dateOfBirth: z.string().optional(), // ISO date (yyyy-mm-dd)
   })
   .refine((v) => v.phone?.trim() || v.email?.trim(), {
@@ -97,7 +120,7 @@ export const updateGuestSchema = z.object({
   city: z.string().optional(),
   businessName: z.string().optional(),
   businessRole: z.string().optional(),
-  gender: z.enum(["male", "female", "other"]).optional(),
+  gender: genderChoice(z.enum(["male", "female", "other"]).optional()),
   dateOfBirth: z.string().optional(), // ISO date (yyyy-mm-dd)
 });
 export type UpdateGuestInput = z.infer<typeof updateGuestSchema>;
@@ -162,12 +185,21 @@ export const updateEnquirySchema = z.object({
     .or(z.literal("")),
   email: z.string().email().optional().or(z.literal("")),
   city: z.string().optional(),
+  /** The lead's source as lib/lead-source keys it: a channel or "form:<id>". */
+  sourceKey: z
+    .string()
+    .refine((k) => parseSourceKey(k) !== null, "Unknown source")
+    .optional(),
   // Set by a rep in the lead drawer — no intake form carries it. "" clears it,
   // the same convention as occupancy.
-  gender: blankable(z.enum(["female", "male", "other"])),
+  gender: genderChoice(blankable(z.enum(["female", "male", "other"]))),
   assignedToSub: z.string().nullable().optional(),
   assignedToName: z.string().nullable().optional(),
   quotedPriceINR: z.number().int().nullable().optional(),
+  // One currency for every amount on the lead. Unknown codes are refused
+  // rather than coerced: a silently-wrong currency misreads the figure by a
+  // factor of eighty.
+  currency: z.enum(CURRENCIES as unknown as [string, ...string[]]).optional(),
   stage: z.enum(STAGE_IDS as [string, ...string[]]).optional(),
   needsAttention: z.boolean().optional(),
   intakeNotes: z.string().nullable().optional(),
@@ -244,6 +276,9 @@ export const confirmUploadSchema = z.object({
   /// id the confirm route handed back with DUPLICATE_FILENAME). Without it a
   /// same-name upload is refused rather than quietly making a second copy.
   replaceDocumentId: z.string().uuid().optional(),
+  /// File this upload against a clinical form (a scan of a handwritten one, or
+  /// the signed printout). Needs clinical.edit; see assertAttachableToForm.
+  clinicalFormId: z.string().uuid().optional(),
 });
 
 // Public website webhook payload (spec §6.3)
@@ -265,6 +300,15 @@ export const enquiryWebhookSchema = z.object({
   /** Free text as the form captured it ("Mini Detox") — becomes a
    *  package:<slug> tag on the card, same as the website-form email path. */
   packagePreference: z.string().optional(),
+  /** Tags the source itself implies, as staff would type them ("Int US
+   *  Oct26"); slugified on the way in like any hand-typed tag.
+   *
+   *  A lead sheet that is its own ad spend needs one shared tag across every
+   *  lead off it — which campaignLabel cannot provide, because that carries
+   *  Meta's own campaign name and so varies per row. Signed requests only
+   *  (see the webhook route), so this cannot be used to tag leads from
+   *  outside. */
+  tags: z.array(z.string().min(1).max(64)).max(10).optional(),
 });
 
 // ---------------------------------------------------------------------------

@@ -2,10 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   computeSystemTags,
   formatTag,
+  isLegacyPreferredDateTag,
   isSystemTag,
   mergeLeadTags,
   packageTag,
-  preferredCheckInTag,
   sortTags,
   tagCategory,
   whatsAppNumberTag,
@@ -128,42 +128,25 @@ describe("WhatsApp number tags", () => {
   });
 });
 
-describe("preferred check-in date tag", () => {
-  it("turns the date the lead asked for into a tag", () => {
-    expect(preferredCheckInTag(new Date("2026-10-02T00:00:00.000Z"))).toBe("p:2026-10-02");
-    expect(preferredCheckInTag("2026-10-02T00:00:00.000Z")).toBe("p:2026-10-02");
+describe("the retired preferred check-in tag", () => {
+  it("is not minted any more", () => {
+    // It used to be: one "p:2026-10-02" per lead, which filled the tag filter
+    // and the guest search with hundreds of single-lead chips.
+    expect(computeSystemTags({}, {})).toEqual([]);
+    expect(
+      computeSystemTags({}, { preferredCheckIn: new Date("2026-10-02T00:00:00.000Z") } as never),
+    ).toEqual([]);
   });
 
-  it("keeps the calendar day the form meant, not a timezone-shifted one", () => {
-    // preferredCheckIn is anchored at UTC midnight and means a day; reading it
-    // in any local zone would move "2 Oct" to the 1st or the 3rd.
-    expect(preferredCheckInTag(new Date("2026-10-02T00:00:00.000Z"))).toBe("p:2026-10-02");
-  });
-
-  it("is nothing when there is no date", () => {
-    expect(preferredCheckInTag(null)).toBeNull();
-    expect(preferredCheckInTag(undefined)).toBeNull();
-    expect(preferredCheckInTag("")).toBeNull();
-    expect(preferredCheckInTag("sometime in October")).toBeNull();
-  });
-
-  it("is a system tag: computed on every save and not removable by hand", () => {
+  it("drops a leftover off a lead the next time its tags are merged", () => {
+    // Rows written before it was retired still carry one, so it has to be
+    // recognised as a stale SYSTEM tag — a custom tag would be kept forever.
     expect(isSystemTag("p:2026-10-02")).toBe(true);
-    expect(computeSystemTags({}, { preferredCheckIn: new Date("2026-10-02T00:00:00.000Z") })).toContain("p:2026-10-02");
-    expect(computeSystemTags({}, {})).not.toContain("p:2026-10-02");
-  });
+    expect(isLegacyPreferredDateTag("p:2026-10-02")).toBe(true);
+    expect(isLegacyPreferredDateTag("mini-detox")).toBe(false);
 
-  it("replaces itself when the lead moves their date", () => {
-    const merged = mergeLeadTags(["p:2026-10-02", "high-intent"], {}, { preferredCheckIn: "2026-11-20T00:00:00.000Z" });
-    expect(merged).toContain("p:2026-11-20");
+    const merged = mergeLeadTags(["p:2026-10-02", "high-intent"], {}, {});
     expect(merged).not.toContain("p:2026-10-02");
     expect(merged).toContain("high-intent"); // a custom tag is never touched
-  });
-
-  it("shows as the chip staff asked for", () => {
-    const tag = formatTag("p:2026-10-02");
-    expect(tag.label).toBe("P:2026-10-02");
-    expect(tag.category).toBe("preferred");
-    expect(tag.className).not.toBe("");
   });
 });

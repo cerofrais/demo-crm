@@ -15,7 +15,7 @@
  */
 
 import { useEffect, useRef, useState } from "react";
-import { ImagePlus, LayoutTemplate, Loader2, Send, X } from "lucide-react";
+import { ImagePlus, Loader2, NotepadText, Send, X } from "lucide-react";
 import { Button, Dialog, Input } from "@/components/ui";
 import { api } from "@/lib/client";
 import { cn } from "@/lib/utils";
@@ -108,7 +108,9 @@ export function MetaTemplatePicker({
         disabled={disabled}
         title="Insert an approved WhatsApp template"
       >
-        <LayoutTemplate className="h-4 w-4" />
+        {/* The clipboard means Meta's approved templates; the CRM's own
+            are the layout icon. One meaning per icon, every surface. */}
+        <NotepadText className="h-4 w-4" />
       </Button>
 
       {open && (

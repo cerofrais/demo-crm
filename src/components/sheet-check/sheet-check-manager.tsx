@@ -21,6 +21,7 @@ interface Source {
   name: string;
   sheetUrl: string;
   campaignLabel: string | null;
+  tags: string[];
   enabled: boolean;
   lastRowNumber: number | null;
   lastCheckedAt: string | null;
@@ -100,6 +101,7 @@ export function SheetCheckManager({ canManage }: { canManage: boolean }) {
   const [url, setUrl] = useState("");
   const [name, setName] = useState("");
   const [campaign, setCampaign] = useState("");
+  const [tagsText, setTagsText] = useState("");
 
   const [tests, setTests] = useState<Record<string, { ok: boolean; text: string }>>({});
   const [result, setResult] = useState<RunResult | null>(null);
@@ -151,10 +153,16 @@ export function SheetCheckManager({ canManage }: { canManage: boolean }) {
 
   const addSheet = () =>
     act("add", async () => {
-      await api.post("/api/sheet-check/sources", { sheetUrl: url, name: name || null, campaignLabel: campaign || null });
+      await api.post("/api/sheet-check/sources", {
+        sheetUrl: url,
+        name: name || null,
+        campaignLabel: campaign || null,
+        tags: tagsText.split(",").map((t) => t.trim()).filter(Boolean),
+      });
       setUrl("");
       setName("");
       setCampaign("");
+      setTagsText("");
       await load();
     }, "Sheet added");
 
@@ -376,6 +384,9 @@ export function SheetCheckManager({ canManage }: { canManage: boolean }) {
                     </a>
                     {!s.enabled && <Badge className="bg-secondary text-muted-foreground">Off</Badge>}
                     {s.campaignLabel && <Badge className="bg-indigo-50 text-indigo-800">{s.campaignLabel}</Badge>}
+                    {s.tags.map((t) => (
+                      <Badge key={t} className="bg-emerald-50 text-emerald-800">{t}</Badge>
+                    ))}
                   </div>
                   <p className="mt-0.5 text-xs text-muted-foreground">
                     {s.lastCheckedAt ? `Last checked ${when(s.lastCheckedAt)}` : "Not checked yet"}
@@ -412,16 +423,17 @@ export function SheetCheckManager({ canManage }: { canManage: boolean }) {
         )}
 
         {canManage && (
-          <div className="grid gap-2 border-t border-border bg-muted/20 p-4 md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_auto]">
+          <div className="grid gap-2 border-t border-border bg-muted/20 p-4 md:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto]">
             <Input value={url} onChange={(e) => setUrl(e.target.value)} placeholder="Full Google Sheets link, including #gid= for the tab" className="h-9 text-sm" />
             <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="Name (optional)" className="h-9 text-sm" />
             <Input value={campaign} onChange={(e) => setCampaign(e.target.value)} placeholder="Campaign label (optional)" className="h-9 text-sm" />
+            <Input value={tagsText} onChange={(e) => setTagsText(e.target.value)} placeholder="Tags, comma separated (optional)" className="h-9 text-sm" />
             <Button size="sm" className="h-9" onClick={addSheet} disabled={!url.trim() || busy === "add"}>
               {busy === "add" ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
               Add sheet
             </Button>
             <p className="text-[11px] text-muted-foreground md:col-span-4">
-              Leave the campaign label blank to work it out from each row&apos;s campaign name, the same way n8n does.
+              Leave the campaign label blank to work it out from each row&apos;s campaign name, the same way n8n does. Tags go on every lead added from this sheet — use the same ones the n8n workflow stamps on it.
             </p>
           </div>
         )}

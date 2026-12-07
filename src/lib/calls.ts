@@ -177,33 +177,43 @@ export interface CallsListFilter {
   tagMatch?: TagMatch;
 }
 
-const MISSED_STATUSES: CallStatus[] = ["no_answer", "voicemail", "failed"];
+/** The statuses the Calls screen files under "missed" — no_answer, voicemail
+ *  (our announcement played), and failed. */
+export const MISSED_STATUSES: CallStatus[] = ["no_answer", "voicemail", "failed"];
+
+/**
+ * Which calls a filter selects. The list and the chart above it both build
+ * their query from this, so what the totals count is always what the list shows.
+ */
+export function callsWhere(filter: CallsListFilter): Prisma.CallWhereInput {
+  return {
+    ...(filter.direction && { direction: filter.direction }),
+    ...(filter.status && { status: filter.status }),
+    ...(filter.repKeycloakId && { repKeycloakId: filter.repKeycloakId }),
+    // The date range and the page cursor both bound startedAt, so they share
+    // one condition. As separate keys the cursor would replace the range.
+    ...((filter.dateFrom || filter.dateTo || filter.cursor) && {
+      startedAt: {
+        ...(filter.dateFrom && { gte: filter.dateFrom }),
+        ...(filter.dateTo && { lte: filter.dateTo }),
+        ...(filter.cursor && { lt: new Date(filter.cursor) }),
+      },
+    }),
+    ...(filter.unattendedOnly && {
+      guestId: null,
+      direction: "inbound" as const,
+      status: { in: MISSED_STATUSES },
+    }),
+    // A call's tags are its lead's. A call with no lead can't match a tag.
+    ...(filter.tags?.length && {
+      enquiry: { tags: tagListFilter(filter.tags, filter.tagMatch ?? "any") },
+    }),
+  };
+}
 
 export async function listCalls(filter: CallsListFilter, limit = 30): Promise<{ items: CallDTO[]; nextCursor: string | null }> {
   const rows = await prisma.call.findMany({
-    where: {
-      ...(filter.direction && { direction: filter.direction }),
-      ...(filter.status && { status: filter.status }),
-      ...(filter.repKeycloakId && { repKeycloakId: filter.repKeycloakId }),
-      ...(filter.dateFrom || filter.dateTo
-        ? {
-            startedAt: {
-              ...(filter.dateFrom && { gte: filter.dateFrom }),
-              ...(filter.dateTo && { lte: filter.dateTo }),
-            },
-          }
-        : {}),
-      ...(filter.cursor && { startedAt: { lt: new Date(filter.cursor) } }),
-      ...(filter.unattendedOnly && {
-        guestId: null,
-        direction: "inbound" as const,
-        status: { in: MISSED_STATUSES },
-      }),
-      // A call's tags are its lead's. A call with no lead can't match a tag.
-      ...(filter.tags?.length && {
-        enquiry: { tags: tagListFilter(filter.tags, filter.tagMatch ?? "any") },
-      }),
-    },
+    where: callsWhere(filter),
     include: INCLUDE,
     orderBy: { startedAt: "desc" },
     take: limit + 1,
@@ -353,24 +363,45 @@ export async function pickRepForCaller(
 }
 
 /**
- * A completed inbound call from a number with no existing lead becomes a new
- * one, mirroring the WhatsApp/email auto-capture pattern (see
+ * The tag a lead gets when it was opened by a call NOBODY ANSWERED — a
+ * missed/voicemail/failed inbound (see MISSED_STATUSES).
+ *
+ * Deliberately a CUSTOM tag, not a system one: system tags are recomputed
+ * from the data on every save (mergeLeadTags), so a rep who removed this one
+ * would watch it come straight back. As a custom tag it is written once at
+ * creation, registered in the shared tag vocabulary by createEnquiry so it
+ * shows up in the picker as a single reusable chip, and can be taken off the
+ * card the moment somebody has actually spoken to the caller — which is the
+ * whole point of it. It is also therefore not something to key an assignment
+ * rule on in the long run, since any rep may clear it.
+ */
+export const MISSED_CALL_TAG = "missed-call";
+
+/**
+ * An inbound call from a number with no existing lead becomes a new one,
+ * mirroring the WhatsApp/email auto-capture pattern (see
  * resolveGuestByPhone/resolveGuestId) — except the owner isn't round-robin:
  * whoever actually answered the call is a far better-informed pick, so it's
  * assigned straight to them via createEnquiry's assignedTo override.
+ *
+ * `missed` tags the card so the board distinguishes "somebody rang and we
+ * never picked up" from a real conversation — without it, a missed call and
+ * a 20-minute consultation look identical on the lead. See MISSED_CALL_TAG.
  */
 export async function createLeadFromCall(
   callUUID: string,
   customerPhone: string,
   repKeycloakId: string | null,
   repName: string | null,
+  missed = false,
 ): Promise<void> {
   try {
     const result = await createEnquiry({
       fullName: customerPhone,
       phone: customerPhone,
       source: "phone",
-      note: "Inbound phone call",
+      note: missed ? "Missed inbound phone call — nobody answered" : "Inbound phone call",
+      enquiryTags: missed ? [MISSED_CALL_TAG] : undefined,
       assignedTo: repKeycloakId && repName ? { sub: repKeycloakId, name: repName } : null,
     });
     await prisma.call.update({

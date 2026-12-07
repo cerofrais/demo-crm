@@ -10,7 +10,7 @@
  */
 import { handle, ok, requireSession, ApiError } from "@/lib/api";
 import { can } from "@/lib/rbac";
-import { getDeletedLead, hardDeleteLead } from "@/lib/deleted-leads";
+import { getDeletedLead, hardDeleteLead, restoreDeletedLead } from "@/lib/deleted-leads";
 
 export const dynamic = "force-dynamic";
 
@@ -52,6 +52,35 @@ export async function DELETE(
     const result = await hardDeleteLead(params.id, { sub: ctx.sub, name: ctx.name });
     if (!result) {
       throw new ApiError("NOT_FOUND", "No deleted lead with that id — a live lead can't be purged", 404);
+    }
+    return ok(result);
+  });
+}
+
+/**
+ * POST /api/deleted-leads/:id — put a soft-deleted lead back on the board,
+ * in the stage it was in.
+ *
+ * Gated on leads.delete, not leads.viewDeleted: whoever can delete a lead
+ * can undelete one, while the read-only archive role stays read-only.
+ */
+export async function POST(
+  _req: Request,
+  { params }: { params: { id: string } },
+) {
+  return handle(async () => {
+    const ctx = await requireSession();
+    if (!can(ctx.roles, "leads.delete")) {
+      throw new ApiError("FORBIDDEN", "Admin only", 403);
+    }
+
+    const result = await restoreDeletedLead(params.id, {
+      sub: ctx.sub,
+      name: ctx.name,
+      role: ctx.roles[0] ?? "STAFF",
+    });
+    if (!result) {
+      throw new ApiError("NOT_FOUND", "No deleted lead with that id — it may already be restored", 404);
     }
     return ok(result);
   });

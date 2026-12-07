@@ -3,17 +3,17 @@ import { handle, ok, requireSession, ApiError } from "@/lib/api";
 import { can, canWorkLeadStage, isPostBookingStage, isAdmin } from "@/lib/rbac";
 import { prisma } from "@/lib/prisma";
 import { applyStageTransition } from "@/lib/stage-transition";
+import { assertDoctorAllowsMove } from "@/lib/consultation-gate-server";
 import { GUEST_WITH_HEALTH_COUNT, toEnquiryDTO, withCurrentAssigneeName } from "@/lib/enquiries";
 import { affectsVisited, refreshGuestVisited } from "@/lib/guest-visits";
 import { moveStageSchema } from "@/lib/validation";
 import { reassignTasksForEnquiry, withRnrProgress, withLostRequestPending, withOpenTasks,
-  createPaymentPendingTask,
-  closePaymentPendingTasks,
   deleteTasksForEnquiry,
 } from "@/lib/tasks";
 import { syncEnquiryTags } from "@/lib/tags-service";
 import { logger } from "@/lib/logger";
 import type { EnquiryStage } from "@prisma/client";
+import { canViewStageNow } from "@/lib/stage-visibility";
 
 export const dynamic = "force-dynamic";
 
@@ -37,10 +37,14 @@ export async function PATCH(
     const isOwner = current.assignedToSub === ctx.sub;
     const isUnassigned = current.assignedToSub === null;
     const allowed =
-      can(ctx.roles, "leads.manage") ||
-      (can(ctx.roles, "leads.ownOnly") &&
-        (isOwner || isUnassigned) &&
-        canWorkLeadStage(ctx.roles, current.stage));
+      (can(ctx.roles, "leads.manage") ||
+        (can(ctx.roles, "leads.ownOnly") &&
+          (isOwner || isUnassigned) &&
+          canWorkLeadStage(ctx.roles, current.stage))) &&
+      // Both ends of the move: a lead cannot be dragged out of, or into, a
+      // column this role cannot see — see lib/stage-visibility.ts.
+      (await canViewStageNow(ctx.roles, current.stage)) &&
+      (await canViewStageNow(ctx.roles, stage));
     if (!allowed) throw new ApiError("FORBIDDEN", "Cannot move this lead", 403);
 
     // Lost/Dead is request-only for everyone, including Admin/Manager — a
@@ -62,6 +66,8 @@ export async function PATCH(
     if (stage === "staff" && current.stage !== "staff" && !isAdmin(ctx.roles)) {
       throw new ApiError("FORBIDDEN", "Only Admin can move a lead to Staff", 403);
     }
+
+    await assertDoctorAllowsMove(current, stage as EnquiryStage);
 
     // Booking Confirmed (or a card dragged straight to Converted, skipping it
     // — the kanban doesn't enforce sequential order) is the Sales -> Reception
@@ -156,6 +162,8 @@ export async function PATCH(
       to: stage as EnquiryStage,
       assignedToSub: updated.assignedToSub,
       referralCodeId: current.referralCodeId,
+      // Linked leads travel together — see lib/stage-transition.
+      linkGroupId: current.linkGroupId,
       actor: { sub: ctx.sub, role: ctx.roles[0] ?? "STAFF", name: ctx.name },
     });
 

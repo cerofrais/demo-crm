@@ -8,14 +8,16 @@ import { cn } from "@/lib/utils";
  * element — doesn't rely on the browser's native scrollbar rendering at
  * all, since recent Chrome auto-hides even CSS-styled (::-webkit-scrollbar)
  * scrollbars as an overlay, regardless of styling. Click-to-jump or
- * drag-the-thumb both work, same as a native scrollbar would.
+ * drag-the-thumb both work, with a mouse or a finger.
  */
 export function HorizontalScrollbar({
   targetRef,
   className,
+  thumbClassName,
 }: {
   targetRef: React.RefObject<HTMLElement>;
   className?: string;
+  thumbClassName?: string;
 }) {
   const [thumb, setThumb] = useState({ leftPct: 0, widthPct: 100 });
   const trackRef = useRef<HTMLDivElement>(null);
@@ -40,6 +42,8 @@ export function HorizontalScrollbar({
     el.addEventListener("scroll", update);
     const ro = new ResizeObserver(update);
     ro.observe(el);
+    // Content that widens without resizing the box (rows loading in) counts too.
+    if (el.firstElementChild) ro.observe(el.firstElementChild);
     return () => {
       el.removeEventListener("scroll", update);
       ro.disconnect();
@@ -61,7 +65,7 @@ export function HorizontalScrollbar({
     scrollToRatio(e.clientX);
   }
 
-  function onThumbMouseDown(e: React.MouseEvent) {
+  function onThumbPointerDown(e: React.PointerEvent) {
     e.preventDefault();
     e.stopPropagation();
     const el = targetRef.current;
@@ -71,17 +75,19 @@ export function HorizontalScrollbar({
     const startX = e.clientX;
     const startScrollLeft = el.scrollLeft;
 
-    function onMove(ev: MouseEvent) {
+    function onMove(ev: PointerEvent) {
       const dx = ev.clientX - startX;
       const ratio = dx / rect.width;
       el!.scrollLeft = startScrollLeft + ratio * el!.scrollWidth;
     }
     function onUp() {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
     }
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
   }
 
   // Nothing to scroll — no point showing a full-width, non-functional bar.
@@ -91,11 +97,11 @@ export function HorizontalScrollbar({
     <div
       ref={trackRef}
       onClick={onTrackClick}
-      className={cn("h-4 w-full shrink-0 cursor-pointer rounded-full bg-secondary", className)}
+      className={cn("h-4 w-full shrink-0 cursor-pointer touch-none rounded-full bg-secondary", className)}
     >
       <div
-        onMouseDown={onThumbMouseDown}
-        className="h-full cursor-grab rounded-full bg-border transition-colors hover:bg-brand-400 active:cursor-grabbing active:bg-brand-500"
+        onPointerDown={onThumbPointerDown}
+        className={cn("h-full cursor-grab rounded-full bg-border transition-colors hover:bg-brand-400 active:cursor-grabbing active:bg-brand-500", thumbClassName)}
         style={{ width: `${thumb.widthPct}%`, marginLeft: `${thumb.leftPct}%` }}
       />
     </div>

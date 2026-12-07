@@ -43,7 +43,7 @@ const HEADERS = [
   "Returning",
   "Blocked",
   "Consent given",
-  "Health record",
+  "Pre-arrival record",
   "Business",
   "Role",
   "First seen",

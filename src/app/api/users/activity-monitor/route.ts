@@ -1,13 +1,15 @@
 /**
- * GET /api/users/activity-monitor?day=YYYY-MM-DD — each staff member's
- * activity-log actions in 10-minute slots for one IST day (today by default).
+ * GET /api/users/activity-monitor?day=YYYY-MM-DD[&range=week|month] — each
+ * staff member's activity-log actions in 10-minute slots for one IST day
+ * (today by default); with `range`, one figure per day for the week (Mon–Sun)
+ * or calendar month containing `day`.
  * Same audience as the Users page.
  */
 import { NextRequest } from "next/server";
 import { handle, ok, requireAnyPermission, ApiError } from "@/lib/api";
 import { listUsers } from "@/lib/keycloak-admin";
 import { logger } from "@/lib/logger";
-import { getActivityMonitor, isDay, istToday } from "@/lib/user-activity";
+import { getActivityMonitor, getActivityRange, isDay, isRangeKind, istToday } from "@/lib/user-activity";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -31,6 +33,11 @@ export async function GET(req: NextRequest) {
         return [];
       });
 
+    const range = req.nextUrl.searchParams.get("range");
+    if (range && range !== "day") {
+      if (!isRangeKind(range)) throw new ApiError("VALIDATION_ERROR", "range must be day, week or month", 400);
+      return ok(await getActivityRange(range, day, staff));
+    }
     return ok(await getActivityMonitor(day, staff));
   });
 }

@@ -1,0 +1,41 @@
+{
+  "_readme": [
+    "Feature switches for the CRM. Every feature is listed here and every one",
+    "is ON. To turn a feature off: set its flag to false, commit, and redeploy \u2014",
+    "nothing else. A flag that is off hides the feature's navigation entry,",
+    "refuses its pages with a 'not enabled' notice, and stops its background",
+    "jobs; its data is left untouched, so turning the flag back on restores it.",
+    "",
+    "A flag name that is not in this file is treated as OFF \u2014 see lib/features.ts.",
+    "That way a typo hides a feature rather than silently enabling something",
+    "nobody listed."
+  ],
+  "features": {
+    "dashboard": true,
+    "leads": true,
+    "guests": true,
+    "tasks": true,
+    "health": true,
+    "packages": true,
+    "rooms": true,
+    "referrals": true,
+    "resources": true,
+    "reports": true,
+    "calls": true,
+    "activity": true,
+    "deletedLeads": true,
+    "aiAudit": true,
+    "askDatabase": true,
+    "users": true,
+    "permissions": true,
+    "whatsappNumbers": true,
+    "autoReply": true,
+    "broadcastStatus": true,
+    "leadAssignment": true,
+    "sheetCheck": true,
+    "messageTemplates": true,
+    "settings": true,
+    "attendance": true,
+    "analytics": true
+  }
+}

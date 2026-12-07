@@ -4,6 +4,7 @@ import { can, canViewLeadStage } from "@/lib/rbac";
 import { listEnquiries, type EnquiryFilters } from "@/lib/enquiries";
 import { createEnquiry } from "@/lib/enquiry-service";
 import { createEnquirySchema } from "@/lib/validation";
+import { visibleStagesNow } from "@/lib/stage-visibility";
 
 export const dynamic = "force-dynamic";
 
@@ -41,7 +42,8 @@ export async function GET(req: NextRequest) {
     // Sales additionally loses visibility once a lead reaches Booking
     // Confirmed — it's handed off to Reception at that point (see the
     // auto-unassign in the stage-transition routes).
-    data = data.filter((e) => canViewLeadStage(ctx.roles, e.stage));
+    const visible = new Set(await visibleStagesNow(ctx.roles));
+    data = data.filter((e) => visible.has(e.stage));
     return ok(data, { total: data.length });
   });
 }

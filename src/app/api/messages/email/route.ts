@@ -24,7 +24,11 @@ const sendSchema = z.object({
   /** A Document already created via /api/files/upload-url + /confirm — attached
    * to the outbound email and left in place so it stays visible in the lead's
    * Documents tab. */
+  /** One attachment — kept for any caller still sending it. */
   attachmentDocumentId: z.string().uuid().optional(),
+  /** Several. Capped: twenty files past the size limit is a slow way to
+   *  learn the send was never going to work. */
+  attachmentDocumentIds: z.array(z.string().uuid()).max(10).optional(),
 });
 
 /**
@@ -98,22 +102,38 @@ export async function POST(req: NextRequest) {
     // guest's own documents or a shared Resources-library file, so a caller
     // can't attach someone else's document.
     let attachments: { filename: string; content: Buffer; contentType?: string; cid?: string }[] | undefined;
-    if (input.attachmentDocumentId) {
-      const doc = await findAttachableDocument(input.attachmentDocumentId, guest.id, ctx.roles);
-      if (!doc) throw new ApiError("NOT_FOUND", "Attachment not found", 404);
-      // F38: HEAD the object before buffering — a multi-GB object would OOM the
-      // pod via Buffer.concat. Cap at ~20MB (headroom under Gmail's 25MB limit).
+    // Either shape of the field, de-duplicated — picking the same file twice
+    // should attach it once, not mail it twice.
+    const attachmentIds = [
+      ...new Set([...(input.attachmentDocumentIds ?? []), ...(input.attachmentDocumentId ? [input.attachmentDocumentId] : [])]),
+    ];
+    if (attachmentIds.length) {
+      // F38: HEAD each object before buffering — a multi-GB object would OOM
+      // the pod via Buffer.concat. Capped at ~20MB (headroom under Gmail's
+      // 25MB limit), and now measured over the WHOLE email: four files of
+      // 8MB each are the same problem as one of 32MB, and the recipient's
+      // server rejects the total, not the file.
       const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
-      const head = await headObject(doc.storageKey);
-      if (head.contentLength > MAX_ATTACHMENT_BYTES) {
-        throw new ApiError(
-          "PAYLOAD_TOO_LARGE",
-          "Attachment exceeds the 20MB email limit",
-          413,
-        );
+      const loaded: { filename: string; content: Buffer; contentType?: string }[] = [];
+      let totalBytes = 0;
+      for (const id of attachmentIds) {
+        const doc = await findAttachableDocument(id, guest.id, ctx.roles);
+        if (!doc) throw new ApiError("NOT_FOUND", "Attachment not found", 404);
+        const head = await headObject(doc.storageKey);
+        totalBytes += head.contentLength;
+        if (totalBytes > MAX_ATTACHMENT_BYTES) {
+          throw new ApiError(
+            "PAYLOAD_TOO_LARGE",
+            attachmentIds.length === 1
+              ? "Attachment exceeds the 20MB email limit"
+              : "Those attachments come to more than the 20MB email limit — send fewer, or smaller ones.",
+            413,
+          );
+        }
+        const content = await getObjectBuffer(doc.storageKey);
+        loaded.push({ filename: doc.filename, content, contentType: doc.mimeType });
       }
-      const content = await getObjectBuffer(doc.storageKey);
-      attachments = [{ filename: doc.filename, content, contentType: doc.mimeType }];
+      attachments = loaded;
     }
 
     // Images inserted via the rich-text editor's "insert image" button are
@@ -138,7 +158,11 @@ export async function POST(req: NextRequest) {
       toEmail: guest.email,
       inReplyTo,
       references,
-      attachmentDocumentId: input.attachmentDocumentId ?? null,
+      // The first also goes in the singular column, so the Document
+      // relation and every existing read keep working untouched.
+      attachmentDocumentId: attachmentIds[0] ?? null,
+      attachmentDocumentIds: attachmentIds,
+      attachmentNames: attachments?.filter((a) => !a.cid).map((a) => a.filename) ?? [],
     };
 
     try {

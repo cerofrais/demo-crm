@@ -6,6 +6,7 @@ import { toEnquiryDTO, withCurrentAssigneeName } from "@/lib/enquiries";
 import { addCustomTag, removeCustomTag } from "@/lib/tags-service";
 import { tagMutationSchema } from "@/lib/validation";
 import { withRnrProgress, withLostRequestPending, withOpenTasks } from "@/lib/tasks";
+import { canViewStageNow } from "@/lib/stage-visibility";
 
 export const dynamic = "force-dynamic";
 
@@ -29,10 +30,13 @@ export async function PATCH(
     });
     if (!enquiry) throw new ApiError("NOT_FOUND", "Enquiry not found", 404);
     const allowed =
-      can(ctx.roles, "leads.manage") ||
-      (can(ctx.roles, "leads.ownOnly") &&
-        enquiry.assignedToSub === ctx.sub &&
-        canWorkLeadStage(ctx.roles, enquiry.stage));
+      (can(ctx.roles, "leads.manage") ||
+        (can(ctx.roles, "leads.ownOnly") &&
+          enquiry.assignedToSub === ctx.sub &&
+          canWorkLeadStage(ctx.roles, enquiry.stage))) &&
+      // A column hidden from this role on the Permissions page is not
+      // editable through the API either — see lib/stage-visibility.ts.
+      (await canViewStageNow(ctx.roles, enquiry.stage));
     if (!allowed) throw new ApiError("FORBIDDEN", "Cannot edit tags on this lead", 403);
 
     if (add) await addCustomTag(params.id, add, ctx.sub);

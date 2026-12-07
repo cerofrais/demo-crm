@@ -54,7 +54,7 @@ export const SYSTEM_ROUTE = `You sort questions asked of a CRM into one of two k
   — for everything else: counts, totals, lists, rankings, reports, anything about many leads, messages, calls, campaigns or staff.
 
 Examples:
-"what is happening with the lead Seema Rani, why is she in contacted column?" -> {"mode": "lead", "name": "Seema Rani"}
+"what is happening with the lead Seema Rani, why is she in the pipeline column?" -> {"mode": "lead", "name": "Seema Rani"}
 "did we ever call 9876543210?" -> {"mode": "lead", "name": "9876543210"}
 "how many leads came in last week?" -> {"mode": "sql"}
 "which rep has the most converted leads?" -> {"mode": "sql"}`;

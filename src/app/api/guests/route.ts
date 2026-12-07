@@ -76,6 +76,7 @@ export async function GET(req: NextRequest) {
               { fullName: { contains: q, mode: "insensitive" as const } },
               { phone: { contains: q } },
               { email: { contains: q, mode: "insensitive" as const } },
+              { uhid: { contains: q, mode: "insensitive" as const } },
               { id: { in: tagMatchIds } },
             ],
           }

@@ -6,6 +6,8 @@ import { voiceNoteTranscriptionEnabled } from "./ai/config";
 
 type MessageWithAttachment = Message & { attachmentDocument: Document | null };
 
+export type AttachmentRef = { id: string; filename: string; mimeType: string };
+
 export function toMessageDTO(
   m: MessageWithAttachment,
   fromLabel: string | null = null,
@@ -13,7 +15,27 @@ export function toMessageDTO(
    *  whether a missing delivery status is meaningful. See isStatusStale. */
   integration: string | null = null,
   replyTo: MessageDTO["replyTo"] = null,
+  /** Every attachment document on the thread, by id — lets a message with
+   *  several of them link each one instead of only the first. Omitted by
+   *  callers that never store more than one (WhatsApp), which fall back to
+   *  the single relation below. */
+  docsById?: Map<string, AttachmentRef>,
 ): MessageDTO {
+  const single = m.attachmentDocument
+    ? {
+        id: m.attachmentDocument.id,
+        filename: m.attachmentDocument.filename,
+        mimeType: m.attachmentDocument.mimeType,
+        sizeBytes: m.attachmentDocument.sizeBytes,
+      }
+    : null;
+  const attachments = docsById
+    ? m.attachmentDocumentIds
+        .map((id) => docsById.get(id))
+        .filter((d): d is AttachmentRef => Boolean(d))
+    : single
+      ? [single]
+      : [];
   return {
     id: m.id,
     direction: m.direction,
@@ -24,16 +46,13 @@ export function toMessageDTO(
     fromEmail: m.fromEmail,
     toEmail: m.toEmail,
     status: m.status,
+    errorDetail: m.status === "failed" ? m.errorDetail : null,
     needsReview: m.needsReview,
+    enquiryId: m.enquiryId,
     metaTemplateName: m.metaTemplateName ?? null,
     createdAt: m.createdAt.toISOString(),
-    attachment: m.attachmentDocument
-      ? {
-          id: m.attachmentDocument.id,
-          filename: m.attachmentDocument.filename,
-          mimeType: m.attachmentDocument.mimeType,
-        }
-      : null,
+    attachment: single,
+    attachments,
     attachmentNames: m.attachmentNames ?? [],
     // Deleted messages are redacted in the thread — the transcript goes with
     // the body, not around it.

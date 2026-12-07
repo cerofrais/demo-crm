@@ -9,6 +9,7 @@ import { logger } from "@/lib/logger";
 import { chatJSON } from "./provider";
 import { logAiDecision } from "./audit";
 import { DATA_FENCE_RULES, fence, llmNumber, llmString, parseLlm } from "./safety";
+import { currencySymbol } from "../currency";
 
 const SYSTEM = `You score sales leads for Trē Wellness, an Ayurvedic wellness retreat in India.
 Given one lead's context, estimate conversion likelihood 0-100 and explain in one sentence.
@@ -48,7 +49,7 @@ export async function scoreEnquiry(enquiryId: string): Promise<void> {
   const prompt = [
     `Lead: ${e.guest.fullName} (${e.guest.city ?? "-"}) — ${e.guest.isReturning ? "RETURNING guest" : "new"}`,
     `Stage: ${e.stage} · Source: ${e.source} · Tags: ${e.tags.join(", ") || "none"}`,
-    `Quoted: ${e.quotedPriceINR ? `₹${e.quotedPriceINR}` : "no"} · Package: ${e.package?.name ?? "-"}`,
+    `Quoted: ${e.quotedPriceINR ? `${currencySymbol(e.currency)}${e.quotedPriceINR}` : "no"} · Package: ${e.package?.name ?? "-"}`,
     `Contact: ${e.guest.phone ? "phone" : ""}${e.guest.email ? " email" : ""}`.trim() || "Contact: none",
     `Days since last activity: ${daysSinceActivity}`,
     // F37 — email subjects are attacker-controlled inbound text: fence each one

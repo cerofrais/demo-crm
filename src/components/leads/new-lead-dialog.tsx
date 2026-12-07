@@ -27,6 +27,8 @@ const SOURCES = [
   ["referral", "Referral"],
   ["walk_in", "Walk-in"],
   ["phone", "Phone"],
+  ["add_on", "Add-on"],
+  ["google_search", "Google Search"],
   ["other", "Other"],
 ] as const;
 
@@ -90,7 +92,13 @@ export function NewLeadDialog({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [form.phone, form.email]);
 
+  // One of the two, not the phone specifically. A card with neither cannot
+  // be called, mailed, or matched to the guest when they come back.
+  const hasContact = Boolean(form.phone.trim() || form.email.trim());
+
   async function submit() {
+    // Only checked when one was typed — a blank phone is now a valid lead,
+    // a malformed one never is.
     const pErr = validatePhone(form.phone);
     if (pErr) { setPhoneError(pErr); return; }
     setPhoneError(null);
@@ -172,7 +180,7 @@ export function NewLeadDialog({
               <Field label="Full name *">
                 <Input value={form.fullName} onChange={(e) => set("fullName", e.target.value)} />
               </Field>
-              <Field label="Phone *">
+              <Field label="Phone">
                 <Input
                   value={form.phone}
                   onChange={(e) => {
@@ -189,6 +197,9 @@ export function NewLeadDialog({
               <Field label="Email">
                 <Input value={form.email} onChange={(e) => set("email", e.target.value)} />
               </Field>
+              <p className="-mt-1 text-xs text-muted-foreground sm:col-span-2">
+                A phone number or an email address — either will do, and both is better.
+              </p>
               <Field label="City">
                 <Input value={form.city} onChange={(e) => set("city", e.target.value)} />
               </Field>
@@ -225,7 +236,7 @@ export function NewLeadDialog({
               </Button>
               <Button
                 onClick={submit}
-                disabled={saving || !form.fullName || !form.phone || (!!existingOpen && !confirmDuplicate)}
+                disabled={saving || !form.fullName || !hasContact || (!!existingOpen && !confirmDuplicate)}
               >
                 {saving && <Loader2 className="h-4 w-4 animate-spin" />}
                 Create lead

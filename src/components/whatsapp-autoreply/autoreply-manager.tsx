@@ -1,11 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Bot, Plus, Loader2, Trash2, ShieldAlert, Sparkles, Mail, Clock, CalendarClock, Paperclip, X, Tag as TagIcon } from "lucide-react";
+import { Bot, Plus, Loader2, Pencil, Trash2, ShieldAlert, Sparkles, Mail, Clock, CalendarClock, NotepadText, Paperclip, X, Tag as TagIcon } from "lucide-react";
 import { Card, Badge, Button, Input, Textarea, Select, Dialog } from "@/components/ui";
 import { LibraryFileField, type LibraryFile } from "@/components/messaging/library-file-field";
 import { EmailAutoReplySection } from "@/components/message-templates/email-autoreply-section";
 import { formatTag, slugifyTag } from "@/lib/lead-tags";
+import { templateBodyParams, templateNeedsHeaderImage } from "@/lib/whatsapp-template";
+import { AUTOREPLY_PARAM_TOKENS, suggestAutoReplyParams } from "@/lib/whatsapp-autoreply-template";
+import type { MetaTemplate } from "@/components/whatsapp/meta-template-picker";
 import { api } from "@/lib/client";
 import { cn, formatIST } from "@/lib/utils";
 
@@ -15,6 +18,11 @@ interface AutoReplyDTO {
   kind: "trigger" | "welcome";
   triggerWord: string | null;
   replyText: string;
+  templateName: string | null;
+  templateLanguage: string | null;
+  templateParams: string[];
+  templateHeaderDocumentId: string | null;
+  templateHeader: LibraryFile | null;
   enabled: boolean;
   activeFromMin: number | null;
   activeToMin: number | null;
@@ -46,6 +54,9 @@ interface WhatsAppNumberOption {
   id: string;
   label: string;
   phoneNumber: string | null;
+  /** "cloud_api" numbers can answer with one of Meta's approved templates;
+   *  QR-paired ("baileys") ones have no templates to offer. */
+  integration: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -136,6 +147,7 @@ export function AutoReplyManager({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [editing, setEditing] = useState<AutoReplyDTO | null>(null);
   const [deleting, setDeleting] = useState<AutoReplyDTO | null>(null);
 
   const load = useCallback(async () => {
@@ -297,7 +309,22 @@ export function AutoReplyManager({
                       )}
                     </td>
                     <td className="max-w-sm truncate px-3 py-2.5 text-xs text-muted-foreground" title={a.replyText}>
+                      {/* The template's name beside what it says — a rep
+                          reading this row needs both: the name is what Meta
+                          approved, the text is what the guest receives. */}
+                      {a.templateName && (
+                        <span className="mr-1.5 inline-flex items-center gap-1 whitespace-nowrap rounded bg-sky-100 px-1.5 py-0.5 text-[11px] font-medium text-sky-800">
+                          <NotepadText className="h-3 w-3" />
+                          {a.templateName}
+                        </span>
+                      )}
                       {a.replyText}
+                      {a.templateHeader && (
+                        <span className="ml-1.5 inline-flex items-center gap-1 whitespace-nowrap text-[11px] text-foreground">
+                          <Paperclip className="h-3 w-3" />
+                          {a.templateHeader.filename}
+                        </span>
+                      )}
                       {a.attachment && (
                         <span className="ml-1.5 inline-flex items-center gap-1 whitespace-nowrap text-[11px] text-foreground">
                           <Paperclip className="h-3 w-3" />
@@ -313,13 +340,22 @@ export function AutoReplyManager({
                     </td>
                     <td className="px-3 py-2.5">
                       {canManage && (
-                        <button
-                          onClick={() => setDeleting(a)}
-                          className="text-muted-foreground hover:text-destructive"
-                          title="Delete"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            onClick={() => setEditing(a)}
+                            className="text-muted-foreground hover:text-foreground"
+                            title="Edit"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            onClick={() => setDeleting(a)}
+                            className="text-muted-foreground hover:text-destructive"
+                            title="Delete"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -342,11 +378,15 @@ export function AutoReplyManager({
 
       <EmailAutoTagSection canManage={canManageEmail} />
 
-      {createOpen && (
-        <AddAutoReplyModal
+      {(createOpen || editing) && (
+        <AutoReplyModal
+          // Remounts per rule, so the form always starts from that rule's
+          // own values rather than the previous one's.
+          key={editing?.id ?? "new"}
           numbers={numbers}
-          onClose={() => setCreateOpen(false)}
-          onCreated={() => { setCreateOpen(false); load(); }}
+          existing={editing}
+          onClose={() => { setCreateOpen(false); setEditing(null); }}
+          onSaved={() => { setCreateOpen(false); setEditing(null); load(); }}
         />
       )}
 
@@ -594,56 +634,149 @@ function EmailWelcomeSection({
   );
 }
 
-function AddAutoReplyModal({
-  numbers, onClose, onCreated,
+/**
+ * One dialog for both writing a new trigger reply and editing an existing
+ * one. Editing shares the form because the two have to agree about what a
+ * valid rule is — a rule edited into a shape the create form would have
+ * refused fails the same way, silently, the next time a guest triggers it.
+ *
+ * The number is fixed once a rule exists: templates belong to the number's
+ * WABA, and moving a rule to another line would quietly take its template
+ * with it.
+ */
+function AutoReplyModal({
+  numbers, existing, onClose, onSaved,
 }: {
   numbers: WhatsAppNumberOption[];
+  /** Null when writing a new rule. */
+  existing: AutoReplyDTO | null;
   onClose: () => void;
-  onCreated: () => void;
+  onSaved: () => void;
 }) {
-  const [numberId, setNumberId] = useState(numbers[0]?.id ?? "");
-  const [triggerWord, setTriggerWord] = useState("");
-  const [replyText, setReplyText] = useState("");
-  const [fromMin, setFromMin] = useState<number | null>(null);
-  const [toMin, setToMin] = useState<number | null>(null);
-  const [attachId, setAttachId] = useState<string | null>(null);
-  const [attachFile, setAttachFile] = useState<LibraryFile | null>(null);
+  const [numberId, setNumberId] = useState(existing?.numberId ?? numbers[0]?.id ?? "");
+  const [triggerWord, setTriggerWord] = useState(existing?.triggerWord ?? "");
+  const [replyText, setReplyText] = useState(existing?.templateName ? "" : existing?.replyText ?? "");
+  const [fromMin, setFromMin] = useState<number | null>(existing?.activeFromMin ?? null);
+  const [toMin, setToMin] = useState<number | null>(existing?.activeToMin ?? null);
+  const [attachId, setAttachId] = useState<string | null>(existing?.attachmentDocumentId ?? null);
+  const [attachFile, setAttachFile] = useState<LibraryFile | null>(existing?.attachment ?? null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const canSave = numberId && replyText.trim();
+  // Template mode — only reachable on a Cloud API number, which is the only
+  // kind that has Meta templates behind it.
+  const [mode, setMode] = useState<"text" | "template">(existing?.templateName ? "template" : "text");
+  const [template, setTemplate] = useState<MetaTemplate | null>(null);
+  const [params, setParams] = useState<string[]>(existing?.templateParams ?? []);
+  const [headerId, setHeaderId] = useState<string | null>(existing?.templateHeaderDocumentId ?? null);
+  const [headerFile, setHeaderFile] = useState<LibraryFile | null>(existing?.templateHeader ?? null);
+
+  const number = numbers.find((n) => n.id === numberId) ?? null;
+  const isCloudApi = number?.integration === "cloud_api";
+  const useTemplate = mode === "template" && isCloudApi;
+
+  // Switching to a QR-paired number takes the template choice with it: those
+  // numbers have no templates, and leaving a stale one selected would save a
+  // rule the server is bound to refuse.
+  useEffect(() => {
+    if (!isCloudApi) {
+      setMode("text");
+      setTemplate(null);
+      setParams([]);
+      setHeaderId(null);
+      setHeaderFile(null);
+    }
+  }, [isCloudApi, numberId]);
+
+  const placeholders = template ? templateBodyParams(template).names : [];
+
+  function pickTemplate(t: MetaTemplate | null, restoring = false) {
+    setTemplate(t);
+    // Restoring is the saved rule's own template arriving from Meta — its
+    // values are already in hand and must not be overwritten with guesses.
+    if (restoring) return;
+    setParams(t ? suggestAutoReplyParams(templateBodyParams(t).names) : []);
+    // A picture picked for one template means nothing to the next.
+    setHeaderId(null);
+    setHeaderFile(null);
+  }
+
+  // Meta rejects a header-image template whose picture is missing, so the
+  // dialog will not save one without it.
+  const needsHeaderImage = Boolean(template && templateNeedsHeaderImage(template));
+
+  const canSave = useTemplate
+    ? Boolean(template) &&
+      params.length === placeholders.length &&
+      params.every((v) => v.trim()) &&
+      (!needsHeaderImage || Boolean(headerId))
+    : Boolean(numberId && replyText.trim());
 
   async function save() {
     setSaving(true);
     setError(null);
     try {
-      await api.post("/api/whatsapp/autoreplies", {
-        numberId,
+      const body = {
         triggerWord: triggerWord.trim() || null,
-        replyText: replyText.trim(),
-        attachmentDocumentId: attachId,
+        // A template rule still needs reply text for the server to accept —
+        // it replaces it with the template's own body, which is what the
+        // settings table then shows.
+        replyText: useTemplate ? templateBody(template) || `(template: ${template?.name})` : replyText.trim(),
+        ...(useTemplate
+          ? {
+              templateName: template!.name,
+              templateLanguage: template!.language,
+              templateParams: params,
+              templateHeaderDocumentId: headerId,
+            }
+          // Nulls, not omissions: an edit that turns a template rule back
+          // into free text has to clear what it was.
+          : {
+              attachmentDocumentId: attachId,
+              templateName: null,
+              templateLanguage: null,
+              templateParams: [],
+              templateHeaderDocumentId: null,
+            }),
         ...normalizeSchedule(fromMin, toMin),
-      });
-      onCreated();
+      };
+      if (existing) await api.patch(`/api/whatsapp/autoreplies/${existing.id}`, body);
+      else await api.post("/api/whatsapp/autoreplies", { ...body, numberId });
+      onSaved();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to create");
+      setError(err instanceof Error ? err.message : existing ? "Failed to save" : "Failed to create");
     } finally {
       setSaving(false);
     }
   }
 
   return (
-    <Dialog open onClose={onClose} title="New auto-reply" className="md:max-w-xl">
+    <Dialog
+      open
+      onClose={onClose}
+      title={existing ? "Edit auto-reply" : "New auto-reply"}
+      className="md:max-w-xl"
+    >
       <div className="space-y-3 p-4 md:p-5">
         <label className="block space-y-1">
           <span className="text-xs font-medium text-muted-foreground">Number</span>
-          <Select value={numberId} onChange={(e) => setNumberId(e.target.value)}>
+          <Select
+            value={numberId}
+            onChange={(e) => setNumberId(e.target.value)}
+            disabled={Boolean(existing)}
+          >
             {numbers.map((n) => (
               <option key={n.id} value={n.id}>
                 {n.label}{n.phoneNumber ? ` (${n.phoneNumber})` : ""}
               </option>
             ))}
           </Select>
+          {existing && (
+            <span className="block text-[11px] text-muted-foreground">
+              A rule stays on the number it was made for — its template belongs to that
+              number. Delete and remake it to move it.
+            </span>
+          )}
         </label>
 
         <label className="block space-y-1">
@@ -658,21 +791,69 @@ function AddAutoReplyModal({
           </span>
         </label>
 
-        <label className="block space-y-1">
-          <span className="text-xs font-medium text-muted-foreground">Reply text</span>
-          <Textarea
-            value={replyText}
-            onChange={(e) => setReplyText(e.target.value)}
-            rows={4}
-            placeholder="Thanks for reaching out — we'll get back to you shortly."
+        {isCloudApi && (
+          <div className="space-y-1">
+            <span className="text-xs font-medium text-muted-foreground">Reply with</span>
+            <div className="flex gap-2">
+              {([
+                ["text", "My own text"],
+                ["template", "An approved template"],
+              ] as const).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  onClick={() => setMode(value)}
+                  className={cn(
+                    "flex-1 rounded-md border px-3 py-2 text-xs font-medium",
+                    mode === value
+                      ? "border-brand-500 bg-brand-50 text-brand-700"
+                      : "border-border text-muted-foreground hover:bg-muted/40",
+                  )}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="block text-[11px] text-muted-foreground">
+              This is the official Cloud API number. A template carries the buttons and
+              header Meta approved with it; your own text reaches the guest only while
+              their 24-hour window is open.
+            </span>
+          </div>
+        )}
+
+        {useTemplate ? (
+          <TemplateReplyFields
+            numberId={numberId}
+            restore={existing?.templateName ? { name: existing.templateName, language: existing.templateLanguage! } : null}
+            template={template}
+            params={params}
+            headerFile={headerFile}
+            onPick={pickTemplate}
+            onParams={setParams}
+            onHeader={(id, file) => { setHeaderId(id); setHeaderFile(file); }}
           />
-        </label>
+        ) : (
+          <label className="block space-y-1">
+            <span className="text-xs font-medium text-muted-foreground">Reply text</span>
+            <Textarea
+              value={replyText}
+              onChange={(e) => setReplyText(e.target.value)}
+              rows={4}
+              placeholder="Thanks for reaching out — we'll get back to you shortly."
+            />
+          </label>
+        )}
 
         <ScheduleFields fromMin={fromMin} toMin={toMin} onChange={(f, t) => { setFromMin(f); setToMin(t); }} />
-        <LibraryFileField
-          attachment={attachFile}
-          onChange={(id, file) => { setAttachId(id); setAttachFile(file); }}
-        />
+        {/* A template brings its own header media, so there is nothing to
+            attach to one. */}
+        {!useTemplate && (
+          <LibraryFileField
+            attachment={attachFile}
+            onChange={(id, file) => { setAttachId(id); setAttachFile(file); }}
+          />
+        )}
 
         {error && <p className="text-xs text-destructive">{error}</p>}
 
@@ -680,11 +861,179 @@ function AddAutoReplyModal({
           <Button variant="outline" onClick={onClose} disabled={saving}>Cancel</Button>
           <Button onClick={save} disabled={!canSave || saving}>
             {saving && <Loader2 className="h-4 w-4 animate-spin" />}
-            Create
+            {existing ? "Save" : "Create"}
           </Button>
         </div>
       </div>
     </Dialog>
+  );
+}
+
+/** A template's body text, as Meta holds it (with {{1}} still in it). */
+function templateBody(t: MetaTemplate | null): string {
+  return t?.components.find((c) => c.type === "BODY")?.text ?? "";
+}
+
+/**
+ * Picking the approved template an auto-reply answers with, setting a value
+ * for each of its placeholders, and choosing the picture a header-image
+ * template carries.
+ *
+ * Only APPROVED templates can be chosen — a pending or rejected one would have
+ * every reply refused by Meta. They are listed with their status rather than
+ * hidden, so "where is the template I submitted" has an answer on the page.
+ *
+ * The header picture is chosen HERE, with the rule, rather than at send time:
+ * nobody is present when an auto-reply fires, and Meta rejects the whole
+ * message if a header-image template arrives without its image.
+ */
+function TemplateReplyFields({
+  numberId, restore, template, params, headerFile, onPick, onParams, onHeader,
+}: {
+  numberId: string;
+  /** An existing rule's template, re-selected once Meta's list arrives. */
+  restore: { name: string; language: string } | null;
+  template: MetaTemplate | null;
+  params: string[];
+  headerFile: LibraryFile | null;
+  onPick: (t: MetaTemplate | null, restoring?: boolean) => void;
+  onParams: (next: string[]) => void;
+  onHeader: (id: string | null, file: LibraryFile | null) => void;
+}) {
+  const [templates, setTemplates] = useState<MetaTemplate[] | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    setTemplates(null);
+    setLoadError(null);
+    if (!restore) onPick(null);
+    setLoading(true);
+    api
+      .get<MetaTemplate[]>(`/api/admin/whatsapp/numbers/${numberId}/templates`)
+      .then((rows) => {
+        if (!live) return;
+        setTemplates(rows);
+        if (restore) {
+          const saved = rows.find((t) => t.name === restore.name && t.language === restore.language);
+          // A template the rule names but Meta no longer lists leaves the
+          // picker empty, with the rest of the rule intact — which is the
+          // honest state, and what the admin has to resolve.
+          if (saved) onPick(saved, true);
+        }
+      })
+      .catch((err) => { if (live) setLoadError(err instanceof Error ? err.message : "Couldn't load templates"); })
+      .finally(() => { if (live) setLoading(false); });
+    return () => { live = false; };
+    // onPick is recreated each render by the parent; re-running on it would
+    // loop. The number is what actually decides which templates apply.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [numberId]);
+
+  const usable = (templates ?? []).filter((t) => t.status === "APPROVED");
+  const unusable = (templates ?? []).filter((t) => t.status !== "APPROVED");
+  const names = template ? templateBodyParams(template).names : [];
+  const needsHeaderImage = Boolean(template && templateNeedsHeaderImage(template));
+
+  return (
+    <div className="space-y-3">
+      <label className="block space-y-1">
+        <span className="text-xs font-medium text-muted-foreground">Template</span>
+        {loading ? (
+          <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" /> Loading this number&apos;s templates…
+          </span>
+        ) : loadError ? (
+          <span className="text-xs text-destructive">{loadError}</span>
+        ) : !usable.length ? (
+          <span className="text-xs text-muted-foreground">
+            This number has no approved template to reply with.
+          </span>
+        ) : (
+          <Select
+            value={template ? `${template.name}|${template.language}` : ""}
+            onChange={(e) => {
+              const [name, language] = e.target.value.split("|");
+              onPick(usable.find((t) => t.name === name && t.language === language) ?? null);
+            }}
+          >
+            <option value="">Choose a template…</option>
+            {usable.map((t) => (
+              <option key={`${t.name}|${t.language}`} value={`${t.name}|${t.language}`}>
+                {t.name} ({t.language})
+              </option>
+            ))}
+          </Select>
+        )}
+      </label>
+
+      {template && (
+        <div className="rounded-md border border-border bg-muted/30 p-3">
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
+            <NotepadText className="h-3.5 w-3.5" /> What it says
+          </div>
+          <p className="mt-1 whitespace-pre-wrap text-xs text-foreground">{templateBody(template)}</p>
+        </div>
+      )}
+
+      {needsHeaderImage && (
+        <div className="space-y-1">
+          <span className="text-xs font-medium text-muted-foreground">Header image</span>
+          <LibraryFileField attachment={headerFile} onChange={onHeader} />
+          <span className="block text-[11px] text-muted-foreground">
+            This template carries a picture above its text. The same one goes to every
+            guest the rule answers, so it has to be a file from the library.
+          </span>
+        </div>
+      )}
+
+      {names.map((name, i) => (
+        <label key={name} className="block space-y-1">
+          <span className="text-xs font-medium text-muted-foreground">
+            Value for {`{{${name}}}`}
+          </span>
+          <Input
+            value={params[i] ?? ""}
+            onChange={(e) => {
+              const next = [...params];
+              next[i] = e.target.value;
+              onParams(next);
+            }}
+            placeholder="[name]"
+          />
+        </label>
+      ))}
+
+      {names.length > 0 && (
+        <p className="text-[11px] text-muted-foreground">
+          One rule answers every guest who says the trigger word, so a value can be a
+          token filled in per guest:{" "}
+          {AUTOREPLY_PARAM_TOKENS.map((t, i) => (
+            <span key={t.token}>
+              {i > 0 && ", "}
+              <code className="rounded bg-muted px-1">{t.token}</code> — {t.label}
+            </span>
+          ))}
+          .
+        </p>
+      )}
+
+      {unusable.length > 0 && (
+        <details className="text-[11px] text-muted-foreground">
+          <summary className="cursor-pointer">
+            {unusable.length} template{unusable.length === 1 ? "" : "s"} Meta won&apos;t send yet
+          </summary>
+          <ul className="mt-1 space-y-0.5 pl-3">
+            {unusable.map((t) => (
+              <li key={`${t.name}|${t.language}`}>
+                {t.name} — {t.status.toLowerCase()}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </div>
   );
 }
 

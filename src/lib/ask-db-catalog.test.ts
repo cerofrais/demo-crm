@@ -41,6 +41,10 @@ describe("the schema shown to the model matches the schema it is allowed to read
     // Staff tags are on the LEAD; Guest.tags is machine-written. Asked for
     // "guests with the tag detox", the model filtered Guest.tags — which holds
     // no such tag — and answered zero twice.
+    // Money: the INR-suffixed columns are no longer all rupees, and a SUM
+    // across currencies is the one wrong answer that looks right.
+    expect(prompt).toContain("MONEY IS NOT ALWAYS RUPEES");
+    expect(prompt).toContain("GROUP BY currency");
     expect(prompt).toContain("TAGS LIVE IN TWO PLACES");
     expect(prompt).toContain("'detox' = ANY(e.tags)");
   });

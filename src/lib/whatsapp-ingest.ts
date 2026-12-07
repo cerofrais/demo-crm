@@ -20,7 +20,7 @@ import type { WhatsAppNumber } from "@prisma/client";
 import { prisma } from "./prisma";
 import { logger } from "./logger";
 import { buildStorageKey, putObjectBuffer } from "./storage";
-import { resolveGuestByPhone, isInternalPhone } from "./whatsapp";
+import { resolveGuestByPhone, internalPhoneKind } from "./whatsapp";
 import { maybeSendAutoReply } from "./whatsapp-autoreply";
 import { applyReplyTag } from "./reply-tag";
 import { applyAutoTags } from "./auto-tag";
@@ -65,13 +65,31 @@ export async function ingestWhatsAppMessage(
   const dup = await prisma.message.findFirst({ where: { channel: "whatsapp", externalId } });
   if (dup) return; // webhook retry, or the echo of a message we already stored via our own send API
 
-  // A staff member's personal number (or one of our own connected business
-  // numbers) on the other end — never a real guest. Most commonly happens
-  // when someone pairs their own phone as a WhatsApp Number for testing;
-  // don't let that traffic get onboarded as a lead. See isInternalPhone().
-  if (await isInternalPhone(phone)) {
-    logger.info({ instanceName, phone, fromMe }, "whatsapp webhook: internal number, skipping");
+  // One of our own connected lines on the other end — a line talking to a
+  // line. Never stored: there is no guest here, and an auto-reply between
+  // two of our numbers would loop.
+  const internal = await internalPhoneKind(phone);
+  if (internal === "our_number") {
+    logger.info({ instanceName, phone, fromMe }, "whatsapp webhook: our own line, skipping");
     return;
+  }
+
+  // A staff member's personal phone. The rule was never "their messages do
+  // not count" — it is that staff traffic must not be ONBOARDED as a lead.
+  // Dropping it outright left a half-written thread wherever a lead for that
+  // number already existed: our side visible, theirs missing, and nothing on
+  // screen to say why. Handled below by the same rule fromMe already used —
+  // sync onto a conversation that exists, never invent one.
+  let staffGuest: { id: string; enquiries: { id: string }[] } | null = null;
+  if (internal === "staff") {
+    staffGuest = await prisma.guest.findFirst({
+      where: { phone, deletedAt: null },
+      select: { id: true, enquiries: { orderBy: { lastActivityAt: "desc" }, take: 1, select: { id: true } } },
+    });
+    if (!staffGuest) {
+      logger.info({ instanceName, phone, fromMe }, "whatsapp webhook: staff phone with no lead, skipping");
+      return;
+    }
   }
 
   let guestId: string;
@@ -110,10 +128,18 @@ export async function ingestWhatsAppMessage(
       logger.info({ instanceName, phone }, "whatsapp webhook: inbound from blocked guest, ignoring");
       return;
     }
-    const resolved = await resolveGuestByPhone(phone, pushName, number.phoneNumber);
-    guestId = resolved.guestId;
-    enquiryId = resolved.enquiryId;
-    isNewGuest = resolved.created ?? false;
+    if (staffGuest) {
+      // Reused, never resolved: resolveGuestByPhone opens a fresh lead when
+      // the existing one is closed, which is exactly the "staff traffic
+      // became a lead" outcome this guard exists to prevent.
+      guestId = staffGuest.id;
+      enquiryId = staffGuest.enquiries[0]?.id;
+    } else {
+      const resolved = await resolveGuestByPhone(phone, pushName, number.phoneNumber);
+      guestId = resolved.guestId;
+      enquiryId = resolved.enquiryId;
+      isNewGuest = resolved.created ?? false;
+    }
   }
 
   let attachmentDocumentId: string | null = null;

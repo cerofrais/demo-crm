@@ -104,7 +104,21 @@ function isHumanSend(a: { actorRole: string; actorSub: string }): boolean {
 const SEND_MATCH_MS = 2 * 60 * 1000;
 
 /** Leads received on IST days `range.start` to `range.end`, both included. */
-export async function buildCresentReport(range: { start: string; end: string }, tags: string[]): Promise<CresentReportDTO> {
+export async function buildCresentReport(
+  range: { start: string; end: string },
+  tags: string[],
+  /**
+   * Soft-deleted leads are left out by default, and the weekly scheduled
+   * send relies on that: a lead someone deleted is one they decided was not
+   * real, and Cresent should not be asked about it every week.
+   *
+   * Asked for explicitly, they come back in — an audit of a month wants to
+   * see what was deleted during it, which is exactly what the default
+   * hides. They are not marked in the CSV: the columns are a fixed contract
+   * with Cresent, and a deleted lead's stage already says where it stopped.
+   */
+  opts: { includeDeleted?: boolean } = {},
+): Promise<CresentReportDTO> {
   const { from, to } = dayRangeBounds(range.start, range.end);
 
   // Tags are matched in code, not in the query: system tags (source, age,
@@ -112,7 +126,10 @@ export async function buildCresentReport(range: { start: string; end: string }, 
   // the row, and the board filters on the merged set — so must this.
   const candidates = tags.length
     ? await prisma.enquiry.findMany({
-        where: { createdAt: { gte: from, lt: to }, deletedAt: null },
+        where: {
+          createdAt: { gte: from, lt: to },
+          ...(opts.includeDeleted ? {} : { deletedAt: null }),
+        },
         orderBy: { createdAt: "asc" },
         select: {
           id: true,
@@ -121,6 +138,7 @@ export async function buildCresentReport(range: { start: string; end: string }, 
           stage: true,
           tags: true,
           source: true,
+          websiteForm: true,
           isReturningFlag: true,
           campaignLabel: true,
           guest: {

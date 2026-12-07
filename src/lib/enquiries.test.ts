@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { matchesRnrFilter } from "./enquiries";
+import { matchesRnrFilter, newerOfMessageOrTask } from "./enquiries";
 
 describe("matchesRnrFilter", () => {
   it("buckets a standard 3-call cadence", () => {
@@ -41,5 +41,40 @@ describe("matchesRnrFilter", () => {
 
   it("ignores a nonsense filter value rather than matching everything", () => {
     expect(matchesRnrFilter({ done: 3, total: 3 }, "banana")).toBe(false);
+  });
+});
+
+/**
+ * What the notification dropdown says about a flagged lead.
+ *
+ * The message used to win outright whenever the guest had ever written in,
+ * with no time bound — so a lead flagged by a task showed a WhatsApp message
+ * from last week and said nothing about the task. Harmless while the only
+ * task that flagged a lead was an RNR call scheduled seconds after the
+ * guest's message; not harmless now that an Admin's remark raises one.
+ */
+describe("newerOfMessageOrTask", () => {
+  const msg = (iso: string) => ({ createdAt: new Date(iso), body: "hi" });
+  const task = (iso: string) => ({ createdAt: new Date(iso), title: "Read the new remark from Harsha" });
+
+  it("shows the remark task raised today over a message from last week", () => {
+    const out = newerOfMessageOrTask(msg("2026-10-20T10:00:00Z"), task("2026-10-28T09:00:00Z"));
+    expect(out.task?.title).toContain("Read the new remark");
+    // Dropped on purpose: the dropdown reads `message` to decide which
+    // channel tab to open, so a row that is about a task must carry none or
+    // it would open the wrong place.
+    expect(out.message).toBeNull();
+  });
+
+  it("still shows a guest's reply when that is the newest thing", () => {
+    const out = newerOfMessageOrTask(msg("2026-10-28T11:00:00Z"), task("2026-10-28T09:00:00Z"));
+    expect(out.message?.body).toBe("hi");
+    expect(out.task).toBeNull();
+  });
+
+  it("copes with either side missing", () => {
+    expect(newerOfMessageOrTask(msg("2026-10-28T11:00:00Z"), undefined).message).not.toBeNull();
+    expect(newerOfMessageOrTask(undefined, task("2026-10-28T11:00:00Z")).task).not.toBeNull();
+    expect(newerOfMessageOrTask(undefined, undefined)).toEqual({ message: null, task: null });
   });
 });

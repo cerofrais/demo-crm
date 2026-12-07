@@ -35,6 +35,7 @@ async function main() {
       id: true,
       tags: true,
       source: true,
+      websiteForm: true,
       campaignLabel: true,
       isReturningFlag: true,
       guest: { select: { fullName: true, dateOfBirth: true, isReturning: true, phone: true } },

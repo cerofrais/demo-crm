@@ -98,6 +98,45 @@ export function configuredMailboxes(): MailboxConfig[] {
   return allMailboxes().filter((m) => m.configured);
 }
 
+/**
+ * The mailboxes the inbound poller should actually read — configured, and
+ * deduplicated by IMAP account.
+ *
+ * Two mailboxes pointed at the same inbox meant two pollers racing for the
+ * same messages, and whichever won stamped its own mailboxId on them. The
+ * Email tab filters by mailbox, so which thread a message landed in was
+ * decided by a race: of 66 inbound emails filed under "doctor", 33 guests
+ * had nothing left in the sales thread at all, and their Email tab looked
+ * empty to whoever was working the lead.
+ *
+ * Keyed on host + user because that is what identifies an inbox — two
+ * mailboxes may legitimately differ in From address while reading the same
+ * account, and it is the READ side that duplicates work. The first one wins,
+ * so "sales" (listed first, and the one that creates leads) keeps the inbox
+ * and "doctor" stands down until it is given an account of its own.
+ *
+ * Sending is untouched: both mailboxes can still send, which is harmless —
+ * two senders on one account produce one outbox, not two copies.
+ */
+export function pollableMailboxes(): MailboxConfig[] {
+  const seen = new Set<string>();
+  const out: MailboxConfig[] = [];
+  for (const m of configuredMailboxes()) {
+    if (!m.imap.host || !m.imap.user) continue;
+    const key = `${m.imap.host.toLowerCase()}|${m.imap.user.trim().toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(m);
+  }
+  return out;
+}
+
+/** The mailboxes skipped by pollableMailboxes(), for an honest log line. */
+export function duplicatePollMailboxes(): MailboxConfig[] {
+  const polled = new Set(pollableMailboxes().map((m) => m.id));
+  return configuredMailboxes().filter((m) => !polled.has(m.id));
+}
+
 /** The mailbox a given user sends from / owns. */
 export function mailboxIdForRoles(roles: AppRole[]): MailboxId {
   return roles.includes("DOCTOR") ? "doctor" : "sales";
@@ -109,8 +148,19 @@ export function mailboxForRoles(roles: AppRole[]): MailboxConfig | undefined {
 
 /** Mailbox threads a user may view: admins see all configured; others see theirs. */
 export function visibleMailboxIds(roles: AppRole[]): MailboxId[] {
-  if (roles.includes("ADMIN")) return configuredMailboxes().map((m) => m.id);
-  return [mailboxIdForRoles(roles)];
+  // Everyone sees every configured mailbox.
+  //
+  // This used to hand a non-admin exactly one mailbox, with no way to
+  // switch — so a message filed under the other one was not merely filtered
+  // out, it was unreachable. With both mailboxes reading one inbox that was
+  // decided by a race, and a guest's whole email history could be invisible
+  // to the person working their lead.
+  //
+  // `roles` is kept because the split is a real possibility, not a mistake:
+  // the day the doctor mailbox gets its own account, who may read it is a
+  // question worth asking again.
+  void roles;
+  return configuredMailboxes().map((m) => m.id);
 }
 
 /**

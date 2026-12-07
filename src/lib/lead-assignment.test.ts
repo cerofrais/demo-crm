@@ -20,7 +20,6 @@ const ALL_LEAD_SOURCES = [
   "walk_in",
   "phone",
   "email",
-  "google_sheets",
   "other",
 ] as const;
 
@@ -30,7 +29,7 @@ describe("which lead sources can be restricted to chosen staff", () => {
     // facebook used not to be: they fell through to the all-Sales default
     // pool, so leads kept reaching reps who had been deliberately left out
     // of every configured channel.
-    for (const source of ["whatsapp", "email", "google_sheets", "website_form", "instagram", "facebook"]) {
+    for (const source of ["whatsapp", "email", "website_form", "instagram", "facebook"]) {
       expect(isSourceRouted(source)).toBe(true);
     }
   });

@@ -18,7 +18,7 @@
 import type { EnquiryStage } from "@prisma/client";
 import { prisma } from "./prisma";
 import {
-  closePaymentPendingTasks,
+  closeStageReminders,
   createDoctorReviewTask,
   createFollowUpTasks,
   createPaymentPendingTask,
@@ -34,10 +34,16 @@ export interface StageTransition {
   assignedToSub: string | null;
   /** Set when the lead carries a referral code, to count a redemption once. */
   referralCodeId?: string | null;
+  /** Set when this lead is linked to others — they move with it. */
+  linkGroupId?: string | null;
   actor: { sub: string; role: string; name: string };
 }
 
-export async function applyStageTransition(t: StageTransition): Promise<void> {
+/**
+ * The move itself, for ONE lead. Never propagates — see
+ * applyStageTransition, which is what callers use.
+ */
+async function applyToOneLead(t: StageTransition): Promise<void> {
   if (t.from === t.to) return;
 
   await prisma.activity.create({
@@ -62,20 +68,93 @@ export async function applyStageTransition(t: StageTransition): Promise<void> {
     await createDoctorReviewTask(t.enquiryId, t.guestName, t.actor.sub);
   }
 
-  // A lead waiting on money gets a standing chase for its owner; leaving the
-  // stage resolves it, forwards to Booking Confirmed or backwards.
+  // A lead waiting on money gets a standing chase for its owner.
   if (t.to === "payment_received") {
     await createPaymentPendingTask(t.enquiryId, t.guestName, t.assignedToSub, t.actor.sub);
   }
-  if (t.from === "payment_received") {
-    await closePaymentPendingTasks(t.enquiryId);
-  }
+
+  // And every reminder the lead has outgrown goes with the move: the chase
+  // once it is out of Payment Pending, the 6-2-1 calls once it is out of RNR.
+  //
+  // Keyed on where the lead ENDS UP, not on which stage it just left. The
+  // difference matters because a reminder can outlive the move that should
+  // have closed it: Rohini Ravi's lead was taken out of Payment Pending from
+  // the drawer on 7 Oct, hours before the fix above made that route raise
+  // transitions at all, so the chase survived. Asking "which stage is this
+  // lead in now?" means the next move of any kind clears it; asking "did it
+  // just leave payment?" could never be true again, and stranded it for good.
+  await closeStageReminders(t.enquiryId, t.to);
 
   // Referral redemption: counted once, when the lead is first booked (§6.5).
   if (t.to === "booking_confirmed" && t.referralCodeId) {
     await prisma.referralCode.update({
       where: { id: t.referralCodeId },
       data: { redemptionCount: { increment: 1 } },
+    });
+  }
+}
+
+/**
+ * A stage move, carried to every lead linked to this one.
+ *
+ * Linked leads are the same person reached on two numbers, so leaving one
+ * behind in Qualified while the other is booked is not a smaller version of
+ * the move — it is the pipeline disagreeing with itself about one guest, and
+ * whichever lead the next person opens decides what they believe.
+ *
+ * Each sibling gets the full treatment, not just a stage column write: its
+ * own stage_change row (so its timeline reads as what happened to IT), its
+ * own tasks raised and its own stale reminders closed. The alternative —
+ * updating the column quietly — would move a lead into RNR with no follow-up
+ * calls, which is the exact bug lib/stage-transition exists to have fixed.
+ *
+ * Propagation is one level deep by construction: siblings go through
+ * applyToOneLead, never back through here, so a group cannot ping-pong.
+ * Siblings ALREADY in the destination stage are skipped — applyToOneLead's
+ * own from === to guard would stop them anyway, and skipping keeps the
+ * activity log free of moves that did not happen.
+ */
+export async function applyStageTransition(t: StageTransition): Promise<void> {
+  await applyToOneLead(t);
+  if (t.from === t.to) return;
+
+  const linkGroupId = t.linkGroupId ?? null;
+  if (!linkGroupId) return;
+
+  const siblings = await prisma.enquiry.findMany({
+    where: {
+      linkGroupId,
+      id: { not: t.enquiryId },
+      deletedAt: null,
+      stage: { not: t.to },
+    },
+    select: {
+      id: true,
+      guestId: true,
+      stage: true,
+      assignedToSub: true,
+      referralCodeId: true,
+      guest: { select: { fullName: true } },
+    },
+  });
+  if (!siblings.length) return;
+
+  for (const s of siblings) {
+    // The column write that the primary lead's own route already did for it.
+    await prisma.enquiry.update({
+      where: { id: s.id },
+      data: { stage: t.to, lastActivityAt: new Date() },
+    });
+    await applyToOneLead({
+      enquiryId: s.id,
+      guestId: s.guestId,
+      guestName: s.guest.fullName,
+      from: s.stage,
+      to: t.to,
+      assignedToSub: s.assignedToSub,
+      referralCodeId: s.referralCodeId,
+      actor: t.actor,
+      linkGroupId,
     });
   }
 }

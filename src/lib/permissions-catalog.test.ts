@@ -69,3 +69,18 @@ describe("role matrix sanity", () => {
     expect(ALL_ROLES.length).toBe(new Set(ALL_ROLES).size);
   });
 });
+
+describe("each newer screen has a switch of its own", () => {
+  const added = [
+    "analytics.view", "analytics.manage", "clinical.view", "clinical.edit",
+    "visits.view", "visits.onLead", "visits.export", "visits.edit", "uhid.issue", "uhid.edit",
+  ] as const;
+
+  it("is listed on the Permissions page and held by Administrator", () => {
+    const documented = new Set(PERMISSION_CATALOG.map((p) => p.key));
+    for (const key of added) {
+      expect(documented.has(key), key).toBe(true);
+      expect(permissionsFor("ADMIN")).toContain(key);
+    }
+  });
+});

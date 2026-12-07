@@ -3,6 +3,8 @@
  * Performance table and the Source × stage matrix both filter on the same
  * period/custom-range picker, so they need identical resolution logic.
  */
+import { dayRangeBounds } from "./cresent-report-shape";
+
 export interface ReportRange {
   start: Date;
   end: Date;
@@ -11,12 +13,29 @@ export interface ReportRange {
   period: string;
 }
 
-/** A custom range (both dates present and valid) always wins over `period`. */
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * One end of a date range, shared with the Calls route. A bare YYYY-MM-DD (what a date input sends) means
+ * that whole day in IST, so it resolves to the day's first or last
+ * millisecond. Anything else is read as the exact instant it names.
+ */
+export function parseRangeBound(raw: string, edge: "start" | "end"): Date {
+  if (!DATE_ONLY.test(raw) || isNaN(Date.parse(raw))) return new Date(raw);
+  const { from, to } = dayRangeBounds(raw, raw);
+  // `to` is the next IST midnight; callers filter with an inclusive `lte`.
+  return edge === "start" ? from : new Date(to.getTime() - 1);
+}
+
+/**
+ * A custom range (both dates present and valid) always wins over `period`.
+ * `start` and `end` are both inclusive.
+ */
 export function resolveReportRange(searchParams: URLSearchParams): ReportRange {
   const rawStart = searchParams.get("startDate");
   const rawEnd = searchParams.get("endDate");
-  const customStart = rawStart ? new Date(rawStart) : null;
-  const customEnd = rawEnd ? new Date(rawEnd) : null;
+  const customStart = rawStart ? parseRangeBound(rawStart, "start") : null;
+  const customEnd = rawEnd ? parseRangeBound(rawEnd, "end") : null;
   const hasCustomRange =
     !!customStart && !!customEnd && !isNaN(customStart.getTime()) && !isNaN(customEnd.getTime());
 

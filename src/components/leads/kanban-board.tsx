@@ -17,6 +17,7 @@ import type { EnquiryStage } from "@prisma/client";
 import type { EnquiryDTO } from "@/lib/types";
 import { LeadCard } from "./lead-card";
 import { HorizontalScrollbar } from "@/components/ui";
+import { Lock } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 function DraggableCard({
@@ -50,15 +51,20 @@ function Column({
   label,
   accent,
   count,
+  locked,
   children,
 }: {
   stage: EnquiryStage;
   label: string;
   accent: string;
   count: number;
+  /** This role may not see into the column. It still renders — the pipeline
+   *  reads as the same shape for everyone — but with nothing in it and
+   *  nothing droppable. See lib/stage-visibility.ts. */
+  locked?: boolean;
   children: React.ReactNode;
 }) {
-  const { setNodeRef, isOver } = useDroppable({ id: stage });
+  const { setNodeRef, isOver } = useDroppable({ id: stage, disabled: locked });
   return (
     <div className="flex w-[280px] shrink-0 flex-col">
       <div className="rounded-t-xl border border-b-0 border-border bg-card">
@@ -67,9 +73,15 @@ function Column({
           <h3 className="text-sm font-semibold uppercase tracking-wide text-foreground">
             {label}
           </h3>
-          <span className="rounded-full bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">
-            {count}
-          </span>
+          {/* No count either: the number of leads in a column is itself
+              information about the column. */}
+          {locked ? (
+            <Lock className="h-3.5 w-3.5 text-muted-foreground" aria-label="Hidden for your role" />
+          ) : (
+            <span className="rounded-full bg-secondary px-2 py-0.5 text-xs font-medium text-secondary-foreground">
+              {count}
+            </span>
+          )}
         </div>
       </div>
       <div
@@ -79,10 +91,21 @@ function Column({
         data-scroll-container
         className={cn(
           "scrollbar-thin flex-1 space-y-2 overflow-y-auto rounded-b-xl border border-t-0 border-border bg-muted/40 p-2 transition-colors",
-          isOver && "bg-brand-50 ring-2 ring-inset ring-brand-300",
+          isOver && !locked && "bg-brand-50 ring-2 ring-inset ring-brand-300",
+          locked && "bg-[repeating-linear-gradient(45deg,transparent,transparent_6px,rgba(0,0,0,0.025)_6px,rgba(0,0,0,0.025)_12px)]",
         )}
       >
-        {children}
+        {locked ? (
+          <div className="flex h-full flex-col items-center justify-center gap-1.5 px-2 py-8 text-center">
+            <Lock className="h-5 w-5 text-muted-foreground/40" />
+            <p className="text-xs font-medium text-muted-foreground">Hidden for your role</p>
+            <p className="text-[11px] text-muted-foreground/70">
+              An admin controls this on the Permissions page.
+            </p>
+          </div>
+        ) : (
+          children
+        )}
       </div>
     </div>
   );
@@ -93,6 +116,7 @@ export function KanbanBoard({
   onMove,
   onSelect,
   stages = STAGES,
+  lockedStages,
   canDrag = true,
 }: {
   enquiries: EnquiryDTO[];
@@ -100,6 +124,8 @@ export function KanbanBoard({
   onSelect: (e: EnquiryDTO) => void;
   /** Columns to render — defaults to the full pipeline. */
   stages?: StageDef[];
+  /** Of those, the ones whose leads this role may not see. */
+  lockedStages?: EnquiryStage[];
   /** False disables dragging entirely — a read-only Viewer. */
   canDrag?: boolean;
 }) {
@@ -116,6 +142,7 @@ export function KanbanBoard({
     return map;
   }, [enquiries, stages]);
 
+  const locked = useMemo(() => new Set(lockedStages ?? []), [lockedStages]);
   const active = enquiries.find((e) => e.id === activeId) ?? null;
 
   function handleStart(ev: DragStartEvent) {
@@ -127,7 +154,9 @@ export function KanbanBoard({
     if (!over) return;
     const target = over.id as EnquiryStage;
     const fromStage = active.data.current?.stage as EnquiryStage | undefined;
-    if (target && fromStage && target !== fromStage) {
+    // A locked column is not a destination — the server refuses the move
+    // anyway, and the card would vanish from the board on the next refetch.
+    if (target && fromStage && target !== fromStage && !locked.has(target)) {
       onMove(String(active.id), target);
     }
   }
@@ -155,6 +184,7 @@ export function KanbanBoard({
               label={s.label}
               accent={s.accent}
               count={items.length}
+              locked={locked.has(s.id)}
             >
               {items.map((e) => (
                 <DraggableCard

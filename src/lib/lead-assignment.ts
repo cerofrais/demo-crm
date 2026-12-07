@@ -10,7 +10,6 @@ export const LEAD_ASSIGNMENT_CATEGORIES: LeadAssignmentCategory[] = [
   "whatsapp",
   "email",
   "call",
-  "google_sheets",
   "website_form",
   "instagram",
   "facebook",
@@ -444,7 +443,7 @@ export async function pickFromEligiblePool(
 }
 
 /**
- * Resolve who a freshly auto-created WhatsApp/email/Google Sheets lead
+ * Resolve who a freshly auto-created WhatsApp/email lead
  * should be assigned to. Falls back to the default Sales->Reception round
  * robin (unchanged) when this category has no eligible staff configured, so
  * nothing changes for anyone who hasn't opened the admin page.

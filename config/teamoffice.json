@@ -1,0 +1,53 @@
+{
+  "_readme": [
+    "TeamOffice attendance sync \u2014 timing and behaviour. Credentials are NOT",
+    "here: they are secrets and live in .env (TEAMOFFICE_*). Switching the",
+    "whole feature off is config/features.json (\"attendance\"), not this file.",
+    "",
+    "Change a value, commit, redeploy. syncEveryMinutes is read by the cron",
+    "container at start-up to write its crontab, so a change to it needs the",
+    "attendance-sync container recreated, which a normal deploy does."
+  ],
+  "baseUrl": "https://api.etimeoffice.com",
+  "_transportComment": [
+    "How the sync reads TeamOffice. \"portal\" signs in to etimeoffice.com the",
+    "way a person does and reads the dashboard lists (today's present,",
+    "late, absent, week off, leave) \u2014 needs only the normal login. \"api\"",
+    "uses api.etimeoffice.com, which needs a separately provisioned API",
+    "account and returns per-day history. Same three TEAMOFFICE_* values",
+    "in .env either way."
+  ],
+  "transport": "portal",
+  "syncEveryMinutes": 60,
+  "_recentDaysComment": [
+    "How far back each hourly sync looks for revisions. TeamOffice recomputes",
+    "a day after the fact \u2014 a late-approved manual punch or a shift",
+    "correction changes a status that was already reported. Each tick re-reads",
+    "the last historyDays days from the Daily Performance report. Older days",
+    "are loaded once with scripts/backfill-attendance-history.ts."
+  ],
+  "recentDays": 3,
+  "_historyDaysComment": [
+    "How many days before today each hourly tick re-reads from TeamOffice's",
+    "Daily Performance report: one report per day, so this many downloads an",
+    "hour. A correction older than this needs the backfill script."
+  ],
+  "historyDays": 7,
+  "_timeoutComment": "Per HTTP request. Their API is slow with Empcode=ALL over a date range.",
+  "requestTimeoutMs": 60000,
+  "_retryComment": [
+    "Retries apply to one request, with the delay doubling each time.",
+    "A tick that still fails is recorded as a failed AttendanceSyncRun and the",
+    "pages fall back to the last good data \u2014 it is never retried into a loop,",
+    "because the next tick is only an hour away."
+  ],
+  "retries": 2,
+  "retryBackoffMs": 5000,
+  "_staleAfterComment": [
+    "How old the newest successful sync may be before the attendance pages",
+    "warn that what they are showing may be behind. Comfortably more than",
+    "syncEveryMinutes so a single missed tick is not an alarm, and short",
+    "enough that a sync which has been broken all morning is obvious."
+  ],
+  "staleAfterMinutes": 150
+}

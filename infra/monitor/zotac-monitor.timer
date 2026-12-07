@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Trē CRM box monitor every hour (first run 6 min after boot)
+
+[Timer]
+OnBootSec=6min
+OnUnitActiveSec=1h
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 import { handle, ok, requirePermission, ApiError } from "@/lib/api";
 import { prisma } from "@/lib/prisma";
-import { canUseWhatsAppIntegration } from "@/lib/rbac";
+import { canUseWhatsAppIntegration, isAdmin } from "@/lib/rbac";
 import { sendWhatsAppMessageSchema } from "@/lib/validation";
 import { sendWhatsAppMessage, sendWhatsAppMedia } from "@/lib/whatsapp";
 import { tagWhatsAppNumberUsed } from "@/lib/whatsapp-number-tag";
@@ -13,6 +13,7 @@ import { queueVoiceNoteTranscription } from "@/lib/ai/voice-note-transcribe";
 import { touchLead } from "@/lib/enquiries";
 import { logger } from "@/lib/logger";
 import { allowedWhatsAppNumbersFor, isNumberAllowed } from "@/lib/whatsapp-number-access";
+import { isReplyOnGuestsOwnLine, lastInboundLine, replyLineProblem } from "@/lib/whatsapp-reply-line";
 import { sendTemplateToGuest } from "@/lib/whatsapp-template-send";
 import type { AuthContext } from "@/lib/api";
 import type { WhatsAppNumber } from "@prisma/client";
@@ -41,15 +42,34 @@ export async function POST(req: NextRequest) {
     if (number.status !== "connected") {
       throw new ApiError("NOT_CONNECTED", "This WhatsApp number isn't connected.", 400);
     }
+    // The line this guest last wrote to. Decided server-side because the rule
+    // below used to live only in the composer's number picker — and had its
+    // hole exactly where it mattered. See lib/whatsapp-reply-line.ts.
+    const mustUse = await lastInboundLine(guest.id);
+
+    // A guest who wrote to the official number is answered on it, by whoever
+    // picks the conversation up. messaging.cloudApi keeps OUTBOUND-FIRST use
+    // of that line with senior staff; it was never meant to push a rep
+    // answering a guest onto a different number, which is the one outcome
+    // worse than letting them use it.
+    const replyingOnTheirLine = isReplyOnGuestsOwnLine(mustUse, number);
+
     // Enforced here too, not just hidden from the picker: the number id comes
     // from the client, so a stale page or a direct call must still be refused.
-    if (!canUseWhatsAppIntegration(ctx.roles, number.integration)) {
+    if (!replyingOnTheirLine && !canUseWhatsAppIntegration(ctx.roles, number.integration)) {
       throw new ApiError(
         "FORBIDDEN",
-        "Only Admin, Manager and Doctor can send from the official WhatsApp number.",
+        "Only Admin, Manager and Doctor can start a conversation on the official WhatsApp number.",
         403,
       );
     }
+
+    // And the other half of the same rule: a 61 conversation is answered on
+    // 61. An admin is exempt — switching a thread deliberately is a decision
+    // they are the ones who have to make when a line goes down; for everyone
+    // else it is the mistake this lock exists to catch.
+    const wrongLine = replyLineProblem(mustUse, number, { isAdmin: isAdmin(ctx.roles) });
+    if (wrongLine) throw new ApiError("WRONG_LINE", wrongLine, 409);
     // An admin can pin a person to specific lines on the Users page. Checked
     // here, not just filtered out of the picker, for the same reason as the
     // check above: the number id comes from the client.

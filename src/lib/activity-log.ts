@@ -3,6 +3,8 @@ import { transcriptExcerpt, transcriptStatusText, transcriptText } from "./voice
 import { voiceNoteTranscriptionEnabled } from "./ai/config";
 import { formatLineNumber, getLineIndex, instancesForNumber, lineForMetadata } from "./whatsapp-lines";
 import { mediaForActivities } from "./activity-media";
+import { callMadeText } from "./call-activity";
+import { LEAD_DELETION_RECORDS } from "./hard-delete-guest";
 
 export interface ActivityFilters {
   actorSub?: string;
@@ -68,19 +70,43 @@ const ACTION_LABELS: Record<string, string> = {
   assign: "Lead assigned",
   contact_update: "Contact info updated",
   booking_update: "Booking details updated",
-  health_update: "Health record updated",
+  health_update: "Pre-arrival record updated",
+  health_deleted: "Pre-arrival record deleted",
+  clinical_form_created: "Clinical form started",
+  clinical_form_updated: "Clinical form updated",
+  clinical_form_completed: "Clinical form completed",
+  clinical_form_reopened: "Clinical form reopened",
+  clinical_form_deleted: "Clinical form deleted",
+  clinical_form_download: "Clinical form viewed / downloaded",
   deletion_decision: "Deletion approved/denied",
   doctor_decision: "Doctor decision recorded",
+  consultation_done: "Phone consultation done",
   auto_deleted: "Lead auto-deleted",
+  lead_hard_deleted: "Lead hard-deleted",
+  lead_purged: "Lead purged from Deleted Leads",
   lead_revived: "Lead revived",
   call_missed: "Call missed",
   call_made: "Call made",
+  uhid_issued: "UHID issued",
+  uhid_changed: "UHID corrected",
   call_answered: "Call answered",
   whatsapp_call_opened: "WhatsApp call log opened",
   bulk_email_sent: "Bulk email sent",
   duplicate_merged: "Duplicate submission merged",
+  lead_from_email: "Lead opened from an email",
   reply_tagged: "Tagged from a broadcast reply",
   auto_tagged: "Tagged from an inbound message",
+  visit_edited: "Visit history row corrected",
+  stay_booked: "Room booked",
+  stay_updated: "Booking changed",
+  stay_checked_in: "Guest checked in",
+  stay_checked_out: "Guest checked out",
+  stay_times_corrected: "Check-in or check-out time corrected",
+  stay_cancelled: "Booking cancelled",
+  stay_payment: "Payment recorded",
+  stay_payment_removed: "Payment removed",
+  stay_emailed: "Booking email sent to client",
+  room_updated: "Room status changed",
 };
 
 /**
@@ -122,6 +148,8 @@ export function formatActionLabel(actionType: string, metadata?: unknown): strin
     if (actionType === "message_sent") return "Voice note sent";
     if (actionType === "message_received") return "Voice note received";
   }
+  // "Call made" alone hides whether the guest was ever reached.
+  if (actionType === "call_made") return callMadeText(metadata);
   const channel = meta?.channel;
   if (typeof channel === "string") {
     const byChannel = CHANNEL_MESSAGE_LABELS[channel]?.[actionType];
@@ -245,6 +273,31 @@ function whatsappLineField(
   return number ? { fromNumber: formatLineNumber(number) } : {};
 }
 
+/**
+ * Guest names for the rows that record a destroyed lead, keyed by activity id.
+ * Every other row gets its name through its lead, but these have none left, so
+ * without this the log says who deleted a lead and not whose it was. Read from
+ * the Guest row, which outlives the lead — the name is not copied onto the
+ * record, so erasing the guest leaves nothing behind.
+ */
+async function deletionRecordGuestNames(
+  rows: { id: string; actionType: string; guestId: string | null }[],
+): Promise<Map<string, string>> {
+  const records = rows.filter((r) => r.guestId && LEAD_DELETION_RECORDS.includes(r.actionType));
+  if (!records.length) return new Map();
+  const guests = await prisma.guest.findMany({
+    where: { id: { in: [...new Set(records.map((r) => r.guestId!))] } },
+    select: { id: true, fullName: true },
+  });
+  const names = new Map(guests.map((g) => [g.id, g.fullName]));
+  return new Map(
+    records.flatMap((r): [string, string][] => {
+      const name = names.get(r.guestId!);
+      return name ? [[r.id, name]] : [];
+    }),
+  );
+}
+
 /** Cursor-paginated activity feed for the admin/manager Activity Log page —
  *  mirrors listAiDecisions()'s shape (same createdAt-cursor approach). */
 export async function listActivity(
@@ -336,9 +389,10 @@ export async function listActivity(
 
   // Voice notes carry their transcript on the Message they came from, fetched
   // once for the whole page rather than per row.
-  const [transcripts, media] = await Promise.all([
+  const [transcripts, media, deletedLeadGuests] = await Promise.all([
     voiceNoteTranscripts(items.map((r) => r.metadata)),
     mediaForActivities(items),
+    deletionRecordGuestNames(items),
   ]);
 
   return {
@@ -357,7 +411,7 @@ export async function listActivity(
           ? "Lead created (manual)"
           : formatActionLabel(r.actionType, r.metadata),
       enquiryId: r.enquiryId,
-      guestName: r.enquiry?.guest?.fullName ?? null,
+      guestName: r.enquiry?.guest?.fullName ?? deletedLeadGuests.get(r.id) ?? null,
       ...(r.actorRole === "system" && r.actionType === "message_received"
         ? { byGuest: true }
         : {}),

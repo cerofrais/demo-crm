@@ -3,10 +3,12 @@ import { can, canViewLeadStage } from "@/lib/rbac";
 import { prisma } from "@/lib/prisma";
 import { mediaForActivities } from "@/lib/activity-media";
 import { stageLabel } from "@/lib/kanban";
+import { callMadeText } from "@/lib/call-activity";
 import type { TimelineItemDTO } from "@/lib/types";
 import type { EnquiryStage } from "@prisma/client";
 import { transcriptExcerpt, transcriptStatusText, transcriptText } from "@/lib/voice-note";
 import { voiceNoteTranscriptionEnabled } from "@/lib/ai/config";
+import { canViewStageNow } from "@/lib/stage-visibility";
 
 export const dynamic = "force-dynamic";
 
@@ -26,7 +28,8 @@ export async function GET(
       select: { assignedToSub: true, stage: true },
     });
     if (!enquiry) throw new ApiError("NOT_FOUND", "Enquiry not found", 404);
-    const allowed = can(ctx.roles, "leads.view") && canViewLeadStage(ctx.roles, enquiry.stage);
+    const allowed =
+      can(ctx.roles, "leads.view") && (await canViewStageNow(ctx.roles, enquiry.stage));
     if (!allowed) throw new ApiError("FORBIDDEN", "Cannot view this lead's timeline", 403);
 
     const [activities, notes] = await Promise.all([
@@ -164,6 +167,8 @@ function describeActivity(
       return "Uploaded a document";
     case "whatsapp_call_opened":
       return "Opened WhatsApp to call the guest";
+    case "call_made":
+      return callMadeText(meta);
     case "call_missed":
       return "Missed call — no one was available to pick up";
     case "call_hunt_next": {
@@ -185,6 +190,8 @@ function describeActivity(
         : "Needs phone consult";
       return `Doctor consultation: ${label}${meta.note ? ` — ${meta.note}` : ""}`;
     }
+    case "consultation_done":
+      return "Phone consultation done — lead accepted";
     case "lead_revived":
       return "Re-engaged — moved back to Contacted";
     case "message_edited":
@@ -221,6 +228,10 @@ function describeActivity(
       const via = typeof meta.source === "string" ? ` via ${meta.source}` : "";
       const campaign = typeof meta.campaignLabel === "string" ? ` (campaign: ${meta.campaignLabel})` : "";
       return `Merged a duplicate submission${via}${campaign}`;
+    }
+    case "lead_from_email": {
+      const who = typeof meta.by === "string" ? ` by ${meta.by}` : "";
+      return `Lead opened from an email${who}`;
     }
     default:
       return type;

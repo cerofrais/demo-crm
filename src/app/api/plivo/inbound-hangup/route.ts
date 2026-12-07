@@ -14,9 +14,11 @@ import {
   noAnswerFallbackXml,
   huntNextRepXml,
   hangupXml,
+  normalizeInboundPhone,
 } from "@/lib/plivo";
 import { completeNextRnrTask } from "@/lib/tasks";
-import { createLeadFromCall, pickAvailableRep, type CallAssignmentRestriction } from "@/lib/calls";
+import { createLeadFromCall, MISSED_STATUSES, pickAvailableRep, type CallAssignmentRestriction } from "@/lib/calls";
+import { internalPhoneKind } from "@/lib/whatsapp";
 import { getCallCategoryAssignmentSettings } from "@/lib/lead-assignment";
 import { logger } from "@/lib/logger";
 import type { CallStatus } from "@prisma/client";
@@ -46,6 +48,64 @@ export async function POST(req: NextRequest) {
   logger.info({ callUUID, dialStatus, callState }, "plivo inbound-hangup");
 
   if (!callUUID) return new Response("OK", { status: 200 });
+
+  /**
+   * A call Plivo never answered leaves no row for us to update.
+   *
+   * Every write below is an UPDATE keyed on callUUID, and the only place a
+   * Call row is created is inbound-answer. So a caller who hangs up during
+   * setup — Plivo reports call_state "DELAYED NEGOTIATION", answer_time
+   * null, duration 0 — never reaches inbound-answer, and this webhook then
+   * found nothing, returned 200 and dropped the call silently. One such
+   * call on 24 Sep was invisible in the CRM while sitting plainly in
+   * Plivo's own log.
+   *
+   * So the row is created here when it is missing. Inbound only: an
+   * outbound row is written by our own click-to-call before Plivo is
+   * involved, so a missing one there means something different and should
+   * not be invented.
+   */
+  // Normalized, exactly as inbound-answer does it. Plivo reports the caller
+  // ID as bare digits ("919876543210"), and the raw value was being written
+  // straight to customerPhone here — the one Plivo route that skipped
+  // normalizeInboundPhone. A row stored that way matches no Guest (phone is
+  // always E.164), so createLeadFromCall below opened a SECOND guest for a
+  // caller we already knew, and computeSystemTags tagged three Indian
+  // mobiles `foreign` because they did not start with "+91".
+  const from = normalizeInboundPhone((form.get("From") as string | null) ?? "") || null;
+  const existing = await prisma.call
+    .findUnique({ where: { callUUID }, select: { id: true } })
+    .catch(() => null);
+  const direction = (form.get("Direction") as string | null) ?? "inbound";
+  let recovered = false;
+  if (!existing && from && direction === "inbound") {
+    const created = await prisma.call
+      .create({
+        data: {
+          direction: "inbound",
+          // Never "completed", whatever CallStatus says: our call flow never
+          // ran for this call, so nobody here answered it.
+          status: "no_answer",
+          callUUID,
+          customerPhone: from,
+          startedAt: new Date(),
+          endedAt: new Date(),
+          durationSec: 0,
+        },
+        select: { id: true },
+      })
+      .catch((err) => {
+        // A racing duplicate webhook is the expected failure here (callUUID
+        // is unique) — not worth an error, and the second one proceeds as a
+        // normal update.
+        logger.info({ err, callUUID }, "plivo inbound-hangup: could not recover call row");
+        return null;
+      });
+    recovered = Boolean(created);
+    if (recovered) {
+      logger.info({ callUUID, from }, "plivo inbound-hangup: recovered a call never answered");
+    }
+  }
 
   if (dialStatus && MISSED_DIAL_STATUSES.has(dialStatus)) {
     const call = await prisma.call.findUnique({
@@ -156,10 +216,17 @@ export async function POST(req: NextRequest) {
       repName: true,
     },
   }).catch(() => null);
-  const alreadyClassified = current && !IN_FLIGHT_STATUSES.has(current.status);
+  // `recovered` excluded deliberately: a row this request just created is
+  // already in a settled status (no_answer), which would otherwise read as
+  // "a previous webhook classified this" and skip the lead creation, the
+  // card float and the activity row below — the very work it exists for.
+  const alreadyClassified = !recovered && current && !IN_FLIGHT_STATUSES.has(current.status);
 
   const finalStatus: CallStatus = alreadyClassified
     ? current.status
+    // A recovered row means our call flow never ran, so "completed" — which
+    // is what Plivo reports once its own leg ends — would be a lie.
+    : recovered ? "no_answer"
     : callState === "no-answer" || callState === "busy" || callState === "timeout" ? "no_answer"
     : callState === "failed" ? "failed"
     : "completed";
@@ -187,13 +254,59 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // A call that connected from a number with no existing lead becomes a new
-  // one, owned by whoever actually answered — mirrors WhatsApp/email
-  // auto-capture, but assigned directly instead of round-robin.
+  /**
+   * A call from a number with no existing lead becomes one — whether or not
+   * anybody answered it.
+   *
+   * Missed calls used to be excluded, which meant somebody who rang, waited
+   * and gave up left nothing behind but a row on the Calls screen that
+   * needed a human to notice and click Add. A missed call from a stranger
+   * is a person who wanted to talk to us; whether it turns out to be a
+   * wrong number is a judgement for whoever picks it up, not one to make by
+   * discarding it.
+   *
+   * An answered call is owned by the rep who answered. A missed one is
+   * owned by the last rep it rang — they are the one who missed it — and
+   * falls to the unassigned queue when it never rang anybody at all. It also
+   * carries the removable `missed-call` tag so the board can tell the two
+   * apart; see MISSED_CALL_TAG.
+   *
+   * Keyed on the call having no LEAD, not on it having no guest. The guest
+   * test assumed "we know who this is, so they already have one", and a
+   * guest with no lead is not rare: there are thousands, left behind by
+   * bulk imports and by guest-only captures where lead creation failed.
+   * inbound-answer matches the caller by phone and stamps guestId, so those
+   * calls looked handled and opened nothing — Sravanthi Ella Siri rang for
+   * 3m40s on 7 Oct, was recorded and scored, and never reached the board.
+   *
+   * Safe for the guest: createEnquiry reuses an existing record by phone and
+   * never overwrites its name, so a real name is not replaced by the number
+   * createLeadFromCall passes as a fallback.
+   */
   let guestId = current?.guestId ?? null;
   let enquiryId = current?.enquiryId ?? null;
-  if (!alreadyClassified && finalStatus === "completed" && current && !current.guestId) {
-    await createLeadFromCall(callUUID, current.customerPhone, current.repKeycloakId, current.repName);
+  const worthALead = finalStatus === "completed" || MISSED_STATUSES.includes(finalStatus);
+  // Our own lines and staff mobiles ring in like anyone else. Onboarding one
+  // as a lead is the same mistake the WhatsApp ingest guards against — see
+  // internalPhoneKind — and a missed internal call is the likeliest of all
+  // to happen, since staff ring the office all day.
+  const internal = current?.customerPhone ? await internalPhoneKind(current.customerPhone) : null;
+  // A blocked caller must not get a lead out of ringing us.
+  const blocked = current?.customerPhone
+    ? await prisma.guest
+        .findFirst({ where: { phone: current.customerPhone }, select: { isBlocked: true } })
+        .then((g) => g?.isBlocked === true)
+        .catch(() => false)
+    : false;
+
+  if (!alreadyClassified && worthALead && current && !current.enquiryId && !internal && !blocked) {
+    await createLeadFromCall(
+      callUUID,
+      current.customerPhone,
+      current.repKeycloakId,
+      current.repName,
+      finalStatus !== "completed",
+    );
     const linked = await prisma.call
       .findUnique({ where: { callUUID }, select: { guestId: true, enquiryId: true } })
       .catch(() => null);

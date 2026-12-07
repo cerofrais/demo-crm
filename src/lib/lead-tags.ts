@@ -1,4 +1,5 @@
 import { ageFromDob } from "./age";
+import { leadSourceKey, leadSourceName } from "./lead-source";
 
 /**
  * Lead tagging — shared (client + server), no DB / node deps.
@@ -7,7 +8,7 @@ import { ageFromDob } from "./age";
  *  • SYSTEM tags  — derived from data and re-computed on every save:
  *      age group  →  "age:<25" | "age:25-40" | "age:40-60" | "age:60+"
  *      revisit    →  "revisit"
- *      source     →  "source:facebook" | "source:website_form" | …
+ *      source     →  "source:facebook" | "source:form:viewing-sample-itinerary" | …
  *  • CUSTOM tags  — free-form slugs added by staff (e.g. "high-intent").
  *
  * System tags use a "category:" prefix so we can recompute them without
@@ -22,9 +23,13 @@ export type TagCategory =
   | "campaign"
   | "foreign"
   | "whatsapp"
-  | "preferred"
   | "custom";
 
+// "p:" is retired — see LEGACY_PREFERRED_DATE_PREFIX. It stays listed so a
+// leftover "p:2026-10-02" still counts as a system tag: mergeLeadTags drops
+// it on the lead's next save, and the free-text tag input refuses to re-add
+// it, which is what "remove the tag" has to mean for rows already carrying
+// one.
 const SYSTEM_PREFIXES = ["age:", "source:", "campaign:", "wa:", "p:"];
 
 /**
@@ -53,30 +58,23 @@ export function whatsAppNumberTag(e164: string | null | undefined): string | nul
 }
 
 /**
- * The check-in date the lead asked for — "p:2026-10-02", shown as
- * "P:2026-10-02".
+ * RETIRED — the check-in date the lead asked for used to be minted as a tag
+ * ("p:2026-10-02", shown as "P:2026-10-02") so the board could be filtered by
+ * arrival week.
  *
- * Reps work the board by when people want to come: whoever asked for the
- * first week of October is one conversation, whatever stage each of them is
- * in. The date was already on the lead (Enquiry.preferredCheckIn, read off
- * the website form), but only inside the card, where it could not be filtered
- * or counted.
+ * It is no longer written. One tag per distinct date meant the tag filter and
+ * the guest search filled up with hundreds of single-lead chips, which buried
+ * the tags staff actually pick from; the date is still on the lead itself
+ * (Enquiry.preferredCheckIn) and still filterable through the date fields.
  *
- * Stored lower-case like every other system prefix — slugifyTag lower-cases,
- * and a mixed-case tag would not survive a round trip through the free-text
- * tag input — and displayed with the capital P staff asked for.
+ * The prefix is kept only so leftovers are recognised and cleaned up — see
+ * SYSTEM_PREFIXES. Nothing produces a new one.
  */
-export const PREFERRED_DATE_TAG_PREFIX = "p:";
+export const LEGACY_PREFERRED_DATE_PREFIX = "p:";
 
-/** A Date (or an ISO string) -> "p:2026-10-02". Null when there is no date. */
-export function preferredCheckInTag(value: Date | string | null | undefined): string | null {
-  if (!value) return null;
-  // preferredCheckIn is anchored at UTC midnight and MEANS a calendar day
-  // (see website-form-parser), so the date part of the ISO string is the day
-  // itself — converting to a local zone here would shift it.
-  const iso = value instanceof Date ? value.toISOString() : String(value);
-  const day = iso.slice(0, 10);
-  return /^\d{4}-\d{2}-\d{2}$/.test(day) ? `${PREFERRED_DATE_TAG_PREFIX}${day}` : null;
+/** Is this a leftover from the retired preferred-check-in tag? */
+export function isLegacyPreferredDateTag(value: string): boolean {
+  return value.startsWith(LEGACY_PREFERRED_DATE_PREFIX);
 }
 
 // "blocked" is Guest-only (set via block/unblock, see tags-service.ts) —
@@ -100,7 +98,6 @@ export function tagCategory(value: string): TagCategory {
   if (value.startsWith("source:")) return "source";
   if (value.startsWith("campaign:")) return "campaign";
   if (value.startsWith(WHATSAPP_TAG_PREFIX)) return "whatsapp";
-  if (value.startsWith(PREFERRED_DATE_TAG_PREFIX)) return "preferred";
   return "custom";
 }
 
@@ -129,6 +126,11 @@ export function slugifyTag(input: string): string {
     .slice(0, 32);
 }
 
+/** The tag a lead gets when its guest also sends a form it was not opened by. */
+export function alsoFormTag(formId: string): string {
+  return slugifyTag(`also ${formId}`);
+}
+
 function ageBucket(age: number | null): string | null {
   if (age == null) return null;
   if (age < 25) return "age:<25";
@@ -143,10 +145,11 @@ interface GuestLike {
 }
 interface EnquiryLike {
   source?: string | null;
+  /** Select it wherever `source` is selected, or a website lead's form is
+   *  dropped from its source tag. */
+  websiteForm?: string | null;
   isReturningFlag?: boolean;
   campaignLabel?: string | null;
-  /** The check-in date the lead asked for, if the form carried one. */
-  preferredCheckIn?: Date | string | null;
 }
 
 /**
@@ -181,13 +184,11 @@ export function computeSystemTags(guest: GuestLike, enquiry: EnquiryLike): strin
   // began (see guest-visits.ts). Not the guest's current state: their first
   // booking must not tag the lead that booked it as a revisit.
   if (enquiry.isReturningFlag) out.push("revisit");
-  if (enquiry.source) out.push(`source:${enquiry.source}`);
+  if (enquiry.source) out.push(`source:${leadSourceKey({ source: enquiry.source, websiteForm: enquiry.websiteForm })}`);
   if (enquiry.campaignLabel) {
     const slug = slugifyTag(enquiry.campaignLabel);
     if (slug) out.push(`campaign:${slug}`);
   }
-  const preferred = preferredCheckInTag(enquiry.preferredCheckIn);
-  if (preferred) out.push(preferred);
   // Has a phone number, and it isn't Indian — a no-phone lead (email-only)
   // isn't "foreign", it's just unknown, so this only fires when there's a
   // number to actually judge.
@@ -210,21 +211,21 @@ export function mergeLeadTags(
   return Array.from(new Set([...system, ...custom]));
 }
 
+/**
+ * The tags a lead's card shows: its own, with current system tags, plus the
+ * guest's WhatsApp-number tags.
+ */
+export function cardTags(
+  persisted: string[] | undefined,
+  guest: GuestLike & { tags: string[] },
+  enquiry: EnquiryLike,
+): string[] {
+  return sortTags([...new Set([...mergeLeadTags(persisted, guest, enquiry), ...guest.tags.filter(isWhatsAppTag)])]);
+}
+
 // ---------------------------------------------------------------------------
 // Display
 // ---------------------------------------------------------------------------
-const SOURCE_LABELS: Record<string, string> = {
-  facebook: "Facebook",
-  instagram: "Instagram",
-  website_form: "Website",
-  referral: "Referral",
-  walk_in: "Walk-in",
-  phone: "Phone",
-  whatsapp: "WhatsApp",
-  google_sheets: "Google Sheets",
-  other: "Other",
-};
-
 const AGE_LABELS: Record<string, string> = {
   "<25": "Under 25",
   "25-40": "25–40",
@@ -247,7 +248,6 @@ const CATEGORY_CLASS: Record<TagCategory, string> = {
   campaign: "bg-indigo-100 text-indigo-800",
   foreign: "bg-rose-100 text-rose-700",
   whatsapp: "bg-emerald-100 text-emerald-800",
-  preferred: "bg-teal-100 text-teal-800",
   custom: "bg-violet-100 text-violet-700",
 };
 
@@ -267,8 +267,7 @@ export function formatTag(value: string): FormattedTag {
   else if (category === "revisit") label = "Revisit";
   else if (category === "foreign") label = "Foreign";
   else if (category === "source") {
-    const s = value.slice(7);
-    label = SOURCE_LABELS[s] ?? s;
+    label = leadSourceName(value.slice(7));
   } else if (category === "campaign") {
     label = titleCaseSlug(value.slice(9));
   } else if (category === "whatsapp") {
@@ -279,11 +278,6 @@ export function formatTag(value: string): FormattedTag {
     const digits = value.slice(WHATSAPP_TAG_PREFIX.length);
     const national = digits.length === 12 && digits.startsWith("91") ? digits.slice(2) : digits;
     label = `WA ${national}`;
-  } else if (category === "preferred") {
-    // Shown exactly as staff asked for it: "P:2026-10-02". The ISO day is
-    // also what someone types into the tag filter when they are looking for
-    // everyone arriving that day.
-    label = `P:${value.slice(PREFERRED_DATE_TAG_PREFIX.length)}`;
   } else {
     label = titleCaseSlug(value);
   }
@@ -303,7 +297,6 @@ export function sortTags(values: string[]): string[] {
     "source",
     "campaign",
     "whatsapp",
-    "preferred",
     "custom",
   ];
   return [...values].sort((a, b) => {

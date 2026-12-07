@@ -148,6 +148,17 @@ describe("buildPushPayload", () => {
     expect(buildPushPayload(l, "My Campaign").payload.campaignLabel).toBe("My Campaign");
   });
 
+  it("carries the sheet's own tags, as the n8n workflow sends them", () => {
+    const [l] = parseLeadRows([HEADER, row(1)]).leads;
+    expect(buildPushPayload(l, null, ["Retarget Nov 26"]).payload.tags).toEqual(["Retarget Nov 26"]);
+  });
+
+  it("sends no tags field at all for a sheet with none", () => {
+    const [l] = parseLeadRows([HEADER, row(1)]).leads;
+    expect("tags" in buildPushPayload(l, null).payload).toBe(false);
+    expect("tags" in buildPushPayload(l, null, []).payload).toBe(false);
+  });
+
   it("recognises the four campaigns, AP/TEL before HYD", () => {
     expect(canonicalCampaign({ campaignName: "CG_Trewellness_SummerDetox_Lead_6June2026_AP&Telangna", adsetName: null, adName: null, formName: null }))
       .toBe("Seasonal Detox Campaign AP/TEL");

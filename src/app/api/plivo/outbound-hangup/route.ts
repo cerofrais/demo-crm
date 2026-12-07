@@ -7,11 +7,9 @@ import { prisma } from "@/lib/prisma";
 import { touchLead } from "@/lib/enquiries";
 import { verifyPlivoRequest, formToParams, isSafeRecordingUrl } from "@/lib/plivo";
 import { logger } from "@/lib/logger";
-import type { CallStatus } from "@prisma/client";
+import { outboundFinalStatus } from "@/lib/call-activity";
 
 export const runtime = "nodejs";
-
-const IN_FLIGHT_STATUSES = new Set(["initiated", "ringing", "connected"]);
 
 export async function POST(req: NextRequest) {
   const form = await req.formData();
@@ -49,16 +47,10 @@ export async function POST(req: NextRequest) {
   // same hangup — overwrite it back to "completed".
   const current = await prisma.call.findUnique({
     where,
-    select: { status: true, guestId: true, enquiryId: true, repKeycloakId: true, repName: true, customerPhone: true },
+    select: { id: true, status: true, answeredAt: true, guestId: true, enquiryId: true, repKeycloakId: true, repName: true, customerPhone: true },
   }).catch(() => null);
-  const alreadyFinalized = current && !IN_FLIGHT_STATUSES.has(current.status);
 
-  const finalStatus: CallStatus = alreadyFinalized
-    ? current.status
-    : callState === "no-answer" ? "no_answer"
-    : callState === "failed" ? "failed"
-    : callState === "busy" ? "failed"
-    : "completed";
+  const finalStatus = outboundFinalStatus(current?.status ?? null, callState);
 
   await prisma.call.update({
     where,
@@ -76,26 +68,46 @@ export async function POST(req: NextRequest) {
   // outbound rep-initiated leg, which is the common case.
   await touchLead(current?.enquiryId);
 
-  // The rep placing the call is a staff action worth showing up in the
-  // Activity Log/Performance report — previously only a MISSED call ever
-  // wrote an Activity row (as a system event), so every outbound call a rep
-  // actually made was invisible there. Only on genuine first finalization,
-  // not a replayed webhook for a call already accounted for.
-  if (!alreadyFinalized && current?.guestId && current.repKeycloakId) {
-    const rep = await prisma.staffProfile
-      .findUnique({ where: { keycloakId: current.repKeycloakId }, select: { role: true } })
+  // The rep placing the call is a staff action worth showing up in the lead's
+  // Activity tab, the Activity Log and the Performance report — answered or
+  // not. An unanswered call is usually ALREADY finalized by now (the guest-leg
+  // webhook marks it no_answer and then hangs this leg up), so "was it already
+  // finalized" can't decide whether to log it. A row already carrying this
+  // call's id can: that is a replayed webhook.
+  // A "completed" call that arrives already finalized is a replay too — only
+  // this handler ever sets that status.
+  const replayOfCompleted = current?.status === "completed";
+  if (current?.guestId && current.repKeycloakId && !replayOfCompleted) {
+    const logged = await prisma.activity
+      .findFirst({
+        where: { guestId: current.guestId, actionType: "call_made", metadata: { path: ["callId"], equals: current.id } },
+        select: { id: true },
+      })
       .catch(() => null);
-    await prisma.activity.create({
-      data: {
-        guestId: current.guestId,
-        enquiryId: current.enquiryId,
-        actorSub: current.repKeycloakId,
-        actorRole: rep?.role ?? "STAFF",
-        actorName: current.repName ?? "Staff",
-        actionType: "call_made",
-        metadata: { status: finalStatus, durationSec: duration, customerPhone: current.customerPhone },
-      },
-    }).catch(() => null);
+    if (!logged) {
+      const rep = await prisma.staffProfile
+        .findUnique({ where: { keycloakId: current.repKeycloakId }, select: { role: true } })
+        .catch(() => null);
+      await prisma.activity.create({
+        data: {
+          guestId: current.guestId,
+          enquiryId: current.enquiryId,
+          actorSub: current.repKeycloakId,
+          actorRole: rep?.role ?? "STAFF",
+          actorName: current.repName ?? "Staff",
+          actionType: "call_made",
+          metadata: {
+            callId: current.id,
+            status: finalStatus,
+            durationSec: duration,
+            customerPhone: current.customerPhone,
+            // answeredAt is stamped when the STAFF member picks up.
+            repAnswered: current.answeredAt !== null,
+            guestAnswered: current.status === "connected",
+          },
+        },
+      }).catch(() => null);
+    }
   }
 
   return new Response("OK", { status: 200 });

@@ -1,22 +1,13 @@
 "use client";
 
-import { MessageCircle, RefreshCw } from "lucide-react";
+import { MessageCircle, RefreshCw, Link2 } from "lucide-react";
 import { Badge } from "@/components/ui";
 import { STAGE_MAP } from "@/lib/kanban";
-import { formatIST } from "@/lib/utils";
+import { cn, formatIST } from "@/lib/utils";
+import { leadHighlight } from "@/lib/lead-highlight";
 import { LeadCard } from "./lead-card";
 import type { EnquiryDTO } from "@/lib/types";
-
-const SOURCE_LABEL: Record<string, string> = {
-  website_form: "Website",
-  whatsapp: "WhatsApp",
-  instagram: "Instagram",
-  facebook: "Facebook",
-  referral: "Referral",
-  walk_in: "Walk-in",
-  phone: "Phone",
-  other: "Other",
-};
+import { leadSourceLabel } from "@/lib/lead-source";
 
 export function LeadsTable({
   enquiries,
@@ -59,14 +50,27 @@ export function LeadsTable({
           <tbody>
             {enquiries.map((e) => {
               const s = STAGE_MAP[e.stage];
+              // Same boundary as the board card — a colleague's remark the
+              // owner has not read, rose once a task time on the lead is up.
+              // The bar goes on the first CELL, not on the row: the row's
+              // `last:border-0` is a :last-child rule and would beat any
+              // border-width set here, leaving the bottom row unmarked.
+              const highlight = leadHighlight(e);
               return (
                 <tr
                   key={e.id}
                   onClick={() => onSelect(e)}
-                  className="cursor-pointer border-b border-border last:border-0 hover:bg-secondary/40"
+                  title={highlight?.title}
+                  className={cn(
+                    "cursor-pointer border-b border-border last:border-0 hover:bg-secondary/40",
+                    highlight?.rowClassName,
+                  )}
                 >
-                  <td className="px-4 py-3">
+                  <td className={cn("px-4 py-3", highlight?.rowBarClassName)}>
                     <span className="inline-flex items-center gap-1.5 font-medium">
+                      {e.linkGroupId && (
+                        <Link2 className="h-3.5 w-3.5 shrink-0 text-violet-600" aria-label="Linked to another lead" />
+                      )}
                       {e.guest.phone}
                       <MessageCircle className="h-3.5 w-3.5 text-green-600" />
                     </span>
@@ -108,7 +112,7 @@ export function LeadsTable({
                   </td>
                   <td className="px-4 py-3">
                     <Badge className="bg-secondary text-secondary-foreground">
-                      {SOURCE_LABEL[e.source] ?? e.source}
+                      {leadSourceLabel(e)}
                     </Badge>
                   </td>
                   <td className="px-4 py-3">

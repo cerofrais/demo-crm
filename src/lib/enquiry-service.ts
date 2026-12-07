@@ -1,7 +1,8 @@
 import { Prisma } from "@prisma/client";
 import { prisma } from "./prisma";
-import { findReturningGuest, toEnquiryDTO, withCurrentAssigneeName } from "./enquiries";
+import { findGuestForEnquiry, findReturningGuest, toEnquiryDTO, withCurrentAssigneeName } from "./enquiries";
 import { reviveGuestIfDeleted } from "./guest-revive";
+import { samePerson } from "./shared-contact";
 import { syncEnquiryTags } from "./tags-service";
 import { assignNextRep } from "./lead-routing";
 import {
@@ -11,7 +12,7 @@ import {
   pickAssigneeForWhatsAppNumber,
   isSourceRouted,
 } from "./lead-assignment";
-import { slugifyTag, computeSystemTags } from "./lead-tags";
+import { slugifyTag, computeSystemTags, alsoFormTag } from "./lead-tags";
 import type { CreateEnquiryInput } from "./validation";
 import type { EnquiryDTO } from "./types";
 import { holdAssignment } from "./held-assignment";
@@ -60,7 +61,11 @@ export async function resolveAutoAssignee(
   // immediately — the previous inline check silently excluded website_form,
   // instagram and facebook, which is how those leads reached every Sales rep
   // regardless of what an admin had configured.
-  return isSourceRouted(source) ? pickAssigneeForCategory(source) : assignNextRep();
+  // A pre-arrival form has its own rule, applied before this is reached (see
+  // routeMedicalForm). With that rule unset it is handed out like any other
+  // mail, which is how it arrived.
+  const channel = source === "pre_arrival" || source === "complimentary" ? "email" : source;
+  return isSourceRouted(channel) ? pickAssigneeForCategory(channel) : assignNextRep();
 }
 
 export interface CreateResult {
@@ -88,6 +93,7 @@ interface Actor {
 
 interface MergeInput {
   source: string;
+  websiteForm?: string | null;
   campaignLabel?: string | null;
   note?: string | null;
   preferredCheckIn?: Date | null;
@@ -114,11 +120,16 @@ async function mergeDuplicateSubmission(
     campaignLabel: string | null;
     stage: string;
     preferredCheckIn: Date | null;
+    websiteForm: string | null;
   },
   input: MergeInput,
   actor?: Actor | null,
 ): Promise<CreateResult> {
-  const dupTag = slugifyTag(`also ${input.source}`);
+  // A second form is named too, so the card shows everything they filled in.
+  const dupTags = [
+    slugifyTag(`also ${input.source}`),
+    ...(input.websiteForm && input.websiteForm !== target.websiteForm ? [alsoFormTag(input.websiteForm)] : []),
+  ];
   const detail = input.campaignLabel ? ` (campaign: ${input.campaignLabel})` : "";
 
   // On an untouched new_lead the newer submission wins the date: that's a
@@ -159,7 +170,7 @@ async function mergeDuplicateSubmission(
     data: {
       // Union, so a second submission naming a different package leaves BOTH
       // on the card — the guest is weighing two, which the rep should see.
-      tags: Array.from(new Set([...target.tags, dupTag, ...(input.enquiryTags ?? [])])),
+      tags: Array.from(new Set([...target.tags, ...dupTags, ...(input.enquiryTags ?? [])])),
       intakeNotes: (target.intakeNotes ? `${target.intakeNotes}\n${noteLine}` : noteLine) + extraNote,
       campaignLabel: target.campaignLabel ?? input.campaignLabel ?? undefined,
       ...(dateChanged ? { preferredCheckIn: newDate } : {}),
@@ -178,6 +189,7 @@ async function mergeDuplicateSubmission(
       actionType: "duplicate_merged",
       metadata: {
         source: input.source,
+        websiteForm: input.websiteForm ?? null,
         campaignLabel: input.campaignLabel ?? null,
         // What the merge actually carried across, so the audit trail explains
         // a changed date rather than it just appearing.
@@ -227,6 +239,11 @@ export async function createEnquiry(
     // lead, E.164. Set only on the inbound-WhatsApp path; routes the lead via
     // WhatsAppNumberAssignmentRule ahead of the campaign and channel rules.
     ourWhatsAppNumber?: string | null;
+    // Website form emails only: which form (lib/website-forms.ts).
+    websiteForm?: string | null;
+    // The guest this is for, already decided: several people can share a phone
+    // or email (lib/website-form-person.ts), so matching on those would not do.
+    forGuestId?: string | null;
   },
   actor?: Actor | null,
 ): Promise<CreateResult> {
@@ -253,9 +270,9 @@ export async function createEnquiry(
   // unique index, so ignoring them here means falling through to a create that
   // dies on a P2002. Matching them and reviving keeps the guest's whole
   // history — tags, health record, past conversations — on one record.
-  const existing = await findReturningGuest(input.phone, input.email, {
-    includeDeleted: true,
-  });
+  const existing = input.forGuestId
+    ? await findGuestForEnquiry(input.forGuestId)
+    : await findReturningGuest(input.phone, input.email, { includeDeleted: true });
   if (existing?.deletedAt) {
     await reviveGuestIfDeleted(existing.id, `new ${input.source} enquiry`);
   }
@@ -275,7 +292,8 @@ export async function createEnquiry(
   let lastStage: string | undefined;
 
   if (existing) {
-    isReturning = true;
+    // A card made a moment ago for this very submission is not a returning guest.
+    isReturning = !input.forGuestId || existing._count.enquiries > 0;
     hasVisited = existing.isReturning;
     priorEnquiries = existing._count.enquiries;
     lastStage = existing.enquiries[0]?.stage;
@@ -286,6 +304,8 @@ export async function createEnquiry(
       data: {
         email: existing.email ?? input.email,
         city: existing.city ?? input.city,
+        // A phone or email is often a family's: a gender only goes on a card of that name.
+        gender: existing.gender || (input.gender && samePerson(existing.fullName, input.fullName) ? input.gender : undefined),
         businessName: existing.businessName ?? input.businessName,
         businessRole: existing.businessRole ?? input.businessRole,
         dateOfBirth: existing.dateOfBirth ?? input.dateOfBirth,
@@ -358,9 +378,9 @@ export async function createEnquiry(
       { dateOfBirth: input.dateOfBirth, phone: input.phone },
       {
         source: input.source,
+        websiteForm: input.websiteForm,
         isReturningFlag: hasVisited,
         campaignLabel: input.campaignLabel,
-        preferredCheckIn: input.preferredCheckIn,
       },
     ),
   ];
@@ -385,6 +405,7 @@ export async function createEnquiry(
       data: {
         guestId,
         source: input.source as never,
+        websiteForm: input.websiteForm ?? null,
         stage: "new_lead",
         isReturningFlag: hasVisited,
         campaignLabel: input.campaignLabel,
@@ -454,7 +475,12 @@ export async function createEnquiry(
       // "New lead" dialog from every auto-created path (webhook, inbound
       // WhatsApp/email, call routing) — the timeline and the admin Activity
       // Log both render it, so a hand-entered lead is visibly hand-entered.
-      metadata: { source: input.source, returning: isReturning, manual: Boolean(actor) },
+      metadata: {
+        source: input.source,
+        ...(input.websiteForm ? { websiteForm: input.websiteForm } : {}),
+        returning: isReturning,
+        manual: Boolean(actor),
+      },
     },
   });
 

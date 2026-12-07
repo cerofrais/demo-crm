@@ -118,6 +118,25 @@ export function cleanMessageBody(body: string | null | undefined): CleanedMessag
   };
 }
 
+/**
+ * The largest image a thread or timeline draws in place; Meta's own cap on a
+ * Cloud API image. There are no thumbnails, so a picture drawn in place is the
+ * original: a 33 MB camera photo (9504×6336) was fetched again every time its
+ * chat opened and unpacked to a couple of hundred megabytes in the browser.
+ * Anything bigger is offered as a download instead.
+ */
+export const MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
+
+/** An unknown size is shown as before. */
+export function isImageTooLargeToShow(mimeType: string, sizeBytes: number | null | undefined): boolean {
+  return mimeType.startsWith("image/") && (sizeBytes ?? 0) > MAX_INLINE_IMAGE_BYTES;
+}
+
+/** "33.3 MB", said beside a file that is too large to preview. */
+export function megabytes(bytes: number): string {
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
 /** Characters beyond which a thread bubble gets a "show full message" toggle. */
 export const LONG_MESSAGE_CHARS = 700;
 

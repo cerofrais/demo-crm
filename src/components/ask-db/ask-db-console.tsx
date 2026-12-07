@@ -182,7 +182,7 @@ export function AskDbConsole({
           onKeyDown={(e) => {
             if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) ask({ question });
           }}
-          placeholder="What are all the messages sent from the 61 number in the last 10 days?&#10;What is happening with the lead Seema Rani, why is she in contacted?"
+          placeholder="What are all the messages sent from the 61 number in the last 10 days?&#10;What is happening with the lead Seema Rani, why is she in the pipeline?"
           rows={3}
           disabled={busy}
         />
@@ -198,7 +198,7 @@ export function AskDbConsole({
 
         <div className="text-xs text-muted-foreground">
           Ask about the business and you get a table with the SQL behind it. Ask about one person by name — &ldquo;what is
-          happening with the lead Seema Rani, why is she in contacted?&rdquo; — and you get a short account of what happened,
+          happening with the lead Seema Rani, why is she in the pipeline?&rdquo; — and you get a short account of what happened,
           with the messages, calls and notes it rests on quoted underneath.
         </div>
 
@@ -486,7 +486,7 @@ export function AskDbConsole({
           records, word for word, and the whole history it read is one click away.
         </p>
         <p>
-          Read-only: writes are refused by the database itself. Health records, uploaded documents and WhatsApp
+          Read-only: writes are refused by the database itself. Health records and clinical forms, uploaded documents and WhatsApp
           credentials are not reachable from here. Every question is recorded in the AI Audit log with the SQL it ran.
         </p>
       </Card>

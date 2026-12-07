@@ -1,14 +1,21 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { X, Clock, Calendar, MessageSquare, FileText, FolderOpen, GitMerge, Mail, MessageCircle, Loader2, Plus, Phone, Play, Sparkles, Trash2, Ban, Paperclip, Download, CheckCircle2, XCircle, ClipboardList, Mic } from "lucide-react";
+import { X, Clock, Calendar, MessageSquare, FileText, FolderOpen, GitMerge, Mail, MessageCircle, Loader2, Plus, Phone, Play, Sparkles, Trash2, Ban, Paperclip, Download, CheckCircle2, XCircle, ClipboardList, Maximize2, Mic, Link2 } from "lucide-react";
 import { Button, Input, Select, Textarea, Badge, Sheet, Dialog, ScrollableTabs, type TabItem } from "@/components/ui";
+import { LeadBookRoomButton } from "@/components/rooms/book-room-button";
 import { AudioRecordButton } from "@/components/ui/audio-record-button";
+import { doctorHold, heldMove, HOLD_OPTION_NOTE, STAGES_AFTER_CONSULTATION } from "@/lib/consultation-gate";
 import { STAGES, STAGE_MAP } from "@/lib/kanban";
+import { LinkedLeadsDialog } from "@/components/leads/linked-leads-dialog";
+import { GuestStays } from "@/components/leads/guest-stays";
+import { GuestHistory } from "@/components/guests/guest-history";
 import { api } from "@/lib/client";
 import { MediaOverlay } from "@/components/media/media-overlay";
+import { isImageTooLargeToShow, megabytes } from "@/lib/message-display";
 import { MergeLeadDialog } from "@/components/leads/merge-lead-dialog";
-import { cn, formatINR, formatIST } from "@/lib/utils";
+import { cn, formatIST } from "@/lib/utils";
+import { CURRENCIES, DEFAULT_CURRENCY, currencyLabel, formatMoney, toCurrency } from "@/lib/currency";
 import { formatTag, sortTags, isSystemTag } from "@/lib/lead-tags";
 import { validateIndianPhone } from "@/lib/validation";
 import { bookingTotalINR } from "@/lib/booking-details";
@@ -20,9 +27,12 @@ import { WhatsAppCallButton } from "@/components/calls/whatsapp-call-button";
 import { CallsPanel } from "@/components/calls/calls-panel";
 import { AssistPanel } from "@/components/ai/assist-panel";
 import { OwnerPicker } from "@/components/leads/owner-picker";
+import { LEAD_HARD_DELETE_DESTROYS } from "@/lib/hard-delete-guest";
 import type { EnquiryDTO, TimelineItemDTO } from "@/lib/types";
 import type { EnquiryStage } from "@prisma/client";
 import { useRouter } from "next/navigation";
+import { CHANNEL_NAMES, FORM_SOURCE_OPTIONS, leadSourceKey, leadSourceLabel } from "@/lib/lead-source";
+import { SourceOptions } from "@/components/leads/source-options";
 
 type Tab = "details" | "remarks" | "conversation" | "whatsapp" | "calls" | "ai" | "documents" | "activity";
 
@@ -53,6 +63,7 @@ const TASK_KIND_LABEL: Record<string, string> = {
   doctor_review: "Doctor review",
   payment_pending: "Payment chase",
   deletion_approval: "Lost/Dead approval",
+  remark_followup: "Remark to read",
 };
 
 export function LeadDrawer({
@@ -61,6 +72,9 @@ export function LeadDrawer({
   canWorkLeads,
   canDelete = false,
   canDoctorDecide = false,
+  canMarkConsultDone = false,
+  canLinkLeads = false,
+  canBookRoom = false,
   isAdmin = false,
   onClose,
   onUpdated,
@@ -77,6 +91,11 @@ export function LeadDrawer({
   canWorkLeads: boolean;
   canDelete?: boolean;
   canDoctorDecide?: boolean;
+  canMarkConsultDone?: boolean;
+  /** Join leads that turn out to be the same person — Admin/Manager/Doctor. */
+  canLinkLeads?: boolean;
+  /** Shows "Book room" beside the tabs — rooms.manage, with Rooms on. */
+  canBookRoom?: boolean;
   /** The Staff stage is Admin-only — hides it from the Stage dropdown for
    *  everyone else, including Manager. */
   isAdmin?: boolean;
@@ -85,6 +104,7 @@ export function LeadDrawer({
   onDeleted?: (id: string) => void;
 }) {
   const [tab, setTab] = useState<Tab>("details");
+  const [linksOpen, setLinksOpen] = useState(false);
   const [timeline, setTimeline] = useState<TimelineItemDTO[]>([]);
   const [loadingTl, setLoadingTl] = useState(false);
   const [remark, setRemark] = useState("");
@@ -94,6 +114,7 @@ export function LeadDrawer({
   const [saving, setSaving] = useState(false);
   const router = useRouter();
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [notesOpen, setNotesOpen] = useState(false);
   const [deleting, setDeleting] = useState<"soft" | "hard" | null>(null);
   const [form, setForm] = useState({
     fullName: "",
@@ -101,7 +122,9 @@ export function LeadDrawer({
     email: "",
     city: "",
     gender: "",
+    sourceKey: "",
     quotedPriceINR: "",
+    currency: DEFAULT_CURRENCY as string,
     stage: "new_lead" as EnquiryStage,
     intakeNotes: "",
     preferredCheckIn: "",
@@ -123,6 +146,8 @@ export function LeadDrawer({
   const [merging, setMerging] = useState(false);
   const [drafting, setDrafting] = useState(false);
   const [draftNote, setDraftNote] = useState<string | null>(null);
+  /** Who was put on the hook by the last remark — see addRemark. */
+  const [remarkNotice, setRemarkNotice] = useState<string | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [taskTitle, setTaskTitle] = useState("");
   const [taskDate, setTaskDate] = useState(() => defaultTaskDateTime().date);
@@ -134,6 +159,7 @@ export function LeadDrawer({
   const [taskConfirm, setTaskConfirm] = useState<OpenTaskItem[] | null>(null);
   const [doctorDeciding, setDoctorDeciding] = useState<string | null>(null);
   const [doctorDecisionError, setDoctorDecisionError] = useState<string | null>(null);
+  const [markingConsult, setMarkingConsult] = useState(false);
   const [requestingLost, setRequestingLost] = useState(false);
   const [requestLostError, setRequestLostError] = useState<string | null>(null);
 
@@ -150,7 +176,9 @@ export function LeadDrawer({
       email: enquiry.guest.email ?? "",
       city: enquiry.guest.city ?? "",
       gender: enquiry.guest.gender ?? "",
+      sourceKey: leadSourceKey(enquiry),
       quotedPriceINR: enquiry.quotedPriceINR?.toString() ?? "",
+      currency: toCurrency(enquiry.currency),
       stage: enquiry.stage,
       intakeNotes: enquiry.intakeNotes ?? "",
       // Stored at UTC midnight for the guest's calendar date, so slicing the
@@ -164,6 +192,7 @@ export function LeadDrawer({
       pricePerDayINR: enquiry.pricePerDayINR?.toString() ?? "",
       roomCategory: enquiry.roomCategory ?? "",
     });
+    setRemarkNotice(null);
     // Clear the attention flag as soon as a rep opens the drawer.
     if (enquiry.needsAttention && canWorkLeads) {
       api
@@ -194,6 +223,7 @@ export function LeadDrawer({
   }, [enquiry, tab]);
 
   if (!enquiry) return null;
+  const hold = doctorHold(enquiry);
 
   async function saveDetails() {
     if (!enquiry) return;
@@ -210,7 +240,11 @@ export function LeadDrawer({
         city: form.city,
         // "" clears it; the schema maps that to null.
         gender: form.gender,
+        // Sent only when changed: the lead may have a source that is not
+        // offered here.
+        ...(form.sourceKey !== leadSourceKey(enquiry) && { sourceKey: form.sourceKey }),
         quotedPriceINR: form.quotedPriceINR ? Number(form.quotedPriceINR) : null,
+        currency: form.currency,
         stage: form.stage,
         intakeNotes: form.intakeNotes,
         // "" clears the date; the schema maps it to null.
@@ -247,6 +281,19 @@ export function LeadDrawer({
       setDoctorDecisionError(errorMessage(e, "Couldn't record the decision. Please try again."));
     } finally {
       setDoctorDeciding(null);
+    }
+  }
+
+  async function markConsultationDone() {
+    if (!enquiry) return;
+    setDoctorDecisionError(null);
+    setMarkingConsult(true);
+    try {
+      onUpdated(await api.post<EnquiryDTO>(`/api/enquiries/${enquiry.id}/consultation-done`, {}));
+    } catch (e) {
+      setDoctorDecisionError(errorMessage(e, "Couldn't mark the consultation done. Please try again."));
+    } finally {
+      setMarkingConsult(false);
     }
   }
 
@@ -304,6 +351,7 @@ export function LeadDrawer({
   async function addRemark(kind: "remark" | "comment" = "remark") {
     if (!enquiry || (!remark.trim() && !remarkAttachment)) return;
     setRemarkError(null);
+    setRemarkNotice(null);
     setSaving(true);
     try {
       let attachmentDocumentId: string | undefined;
@@ -337,7 +385,18 @@ export function LeadDrawer({
         });
         attachmentDocumentId = confirmed.id;
       }
-      await api.post(`/api/enquiries/${enquiry.id}/notes`, { body: remark, attachmentDocumentId, kind });
+      // An Admin/Manager/Doctor writing on somebody else's lead raises a task
+      // in the owner's queue, so the API says whose. Without this the author
+      // has no way to tell whether anybody will ever read what they wrote.
+      const saved = await api.post<{ notifiedOwnerName: string | null }>(
+        `/api/enquiries/${enquiry.id}/notes`,
+        { body: remark, attachmentDocumentId, kind },
+      );
+      setRemarkNotice(
+        saved.notifiedOwnerName
+          ? `${saved.notifiedOwnerName} has been notified and has a task to read this.`
+          : null,
+      );
       setRemark("");
       setRemarkAttachment(null);
       if (remarkFileRef.current) remarkFileRef.current.value = "";
@@ -508,10 +567,59 @@ export function LeadDrawer({
       scrollBody={false}
       ariaLabel={`Lead: ${g.fullName}`}
     >
+      {linksOpen && (
+        <LinkedLeadsDialog
+          enquiryId={enquiry.id}
+          guestName={g.fullName}
+          onClose={() => setLinksOpen(false)}
+          onChanged={() => {
+            // The set changed, so this lead's own linkGroupId and owner may
+            // have too — refetch rather than guessing at the new shape.
+            api.get<EnquiryDTO>(`/api/enquiries/${enquiry.id}`).then(onUpdated).catch(() => {});
+          }}
+          onOpenLead={(id) => {
+            setLinksOpen(false);
+            // Same deep link the Tasks list uses, so a lead this viewer may
+            // not open fails with the message that already exists.
+            window.location.href = `/leads?lead=${id}`;
+          }}
+        />
+      )}
+
       {/* Header */}
-      <div className="flex shrink-0 items-start justify-between border-b border-border px-4 py-4 md:px-6">
-        <div className="min-w-0">
-          <h2 className="truncate text-lg font-semibold text-foreground">{g.fullName}</h2>
+      <div className="flex shrink-0 items-start gap-2 border-b border-border px-4 py-4 md:px-6">
+        <div className="min-w-0 flex-1">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <h2 className="truncate text-lg font-semibold text-foreground">{g.fullName}</h2>
+            {/* Beside the name because that is the thing it qualifies: this
+                guest is also the guest on another ticket. Lit when linked,
+                outline when not, so it reads as a state and not just an
+                action. Hidden entirely from roles that cannot link. */}
+            {canLinkLeads && (
+              <button
+                type="button"
+                onClick={() => setLinksOpen(true)}
+                title={
+                  enquiry.linkGroupId
+                    ? "Linked to other leads — open the list"
+                    : "Link this to another lead for the same person"
+                }
+                aria-label="Linked leads"
+                className={cn(
+                  "shrink-0 rounded p-1 transition-colors",
+                  // Violet, matching the card indicator, and deliberately
+                  // not the brand colour the "Returning guest" badge uses
+                  // right beside it — two different facts should not look
+                  // like one.
+                  enquiry.linkGroupId
+                    ? "bg-violet-100 text-violet-700 hover:bg-violet-200"
+                    : "text-muted-foreground hover:bg-secondary hover:text-foreground",
+                )}
+              >
+                <Link2 className="h-4 w-4" />
+              </button>
+            )}
+          </div>
           <p className="text-sm text-muted-foreground">
             {g.phone}
             {enquiry.isReturningFlag && (
@@ -519,7 +627,11 @@ export function LeadDrawer({
             )}
           </p>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        {/* Wraps instead of overflowing. These are five or six controls, and
+            on a phone they were wider than the screen — the row ran off the
+            right edge and took the close button with it, leaving no way back
+            to the pipeline. */}
+        <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
           <CallButton
             guestId={g.id}
             enquiryId={enquiry.id}
@@ -574,14 +686,16 @@ export function LeadDrawer({
               <Trash2 className="h-4 w-4" />
             </button>
           )}
-          <button
-            onClick={onClose}
-            aria-label="Close"
-            className="flex h-11 w-11 items-center justify-center rounded-md hover:bg-secondary lg:h-9 lg:w-9"
-          >
-            <X className="h-5 w-5" />
-          </button>
         </div>
+        {/* Outside the wrapping group on purpose: whatever else is on the
+            row, the way out stays pinned to the corner and on screen. */}
+        <button
+          onClick={onClose}
+          aria-label="Close"
+          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-md hover:bg-secondary lg:h-9 lg:w-9"
+        >
+          <X className="h-5 w-5" />
+        </button>
       </div>
 
       {/* Returning banner — only for a guest who had stayed before this lead
@@ -590,7 +704,7 @@ export function LeadDrawer({
       {enquiry.isReturningFlag && (
         <div className="shrink-0 border-b border-brand-200 bg-brand-50 px-4 py-2 text-sm text-brand-800 md:px-6">
           {g.hasHealthRecord
-            ? "Previously visited — health & preference history is on file. Confirm contact details only."
+            ? "Previously visited — a health record with health & preference history is on file. Confirm contact details only."
             : g.hasHealthRecord === false
               ? "Previously visited — no health record on file yet."
               : "Previously visited."}
@@ -603,9 +717,20 @@ export function LeadDrawer({
         </div>
       )}
 
-      {/* Tabs */}
-      <div className="shrink-0">
-        <ScrollableTabs tabs={TABS} active={tab} onChange={(k) => setTab(k as Tab)} />
+      {/* Tabs. "Book room" sits outside the scrolling strip, so it stays in
+          view however narrow the drawer is. */}
+      <div className="flex shrink-0 items-stretch">
+        <ScrollableTabs className="min-w-0 flex-1" tabs={TABS} active={tab} onChange={(k) => setTab(k as Tab)} />
+        {canBookRoom && (
+          <div className="flex shrink-0 items-center border-b border-border px-2 md:pr-6">
+            <LeadBookRoomButton
+              enquiry={enquiry}
+              onBooked={() => {
+                api.get<EnquiryDTO>(`/api/enquiries/${enquiry.id}`).then(onUpdated).catch(() => {});
+              }}
+            />
+          </div>
+        )}
       </div>
 
       {/* Body — conversation/whatsapp fill height (scroll internally); other tabs scroll here */}
@@ -680,6 +805,49 @@ export function LeadDrawer({
                   {enquiry.doctorDecisionNote && (
                     <p className="mt-1 text-xs opacity-80">{enquiry.doctorDecisionNote}</p>
                   )}
+                  {enquiry.consultationDoneAt && (
+                    <p className="mt-1 text-sm font-medium text-brand-800">
+                      Phone consultation done —{" "}
+                      {formatIST(enquiry.consultationDoneAt, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}
+                    </p>
+                  )}
+                  {hold && !STAGES_AFTER_CONSULTATION.includes(enquiry.stage) && (
+                    <>
+                      <p className="mt-1 text-xs opacity-90">
+                        {hold === "awaiting_consult"
+                          ? "Waiting for the phone consultation. Marking it done accepts the lead. If the doctor is rejecting it, use Lost/Dead at the top."
+                          : "The lead can't move forward. Use Lost/Dead at the top to close it."}
+                      </p>
+                      {enquiry.stage === "doctor_consultation" && (
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          {hold === "awaiting_consult" && canMarkConsultDone && (
+                            <Button size="sm" onClick={markConsultationDone} disabled={markingConsult}>
+                              {markingConsult && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                              Consultation done
+                            </Button>
+                          )}
+                          {hold === "rejected" && canDoctorDecide && (
+                            <>
+                              <Button size="sm" onClick={() => recordDoctorDecision("accepted")} disabled={doctorDeciding !== null}>
+                                {doctorDeciding === "accepted" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                                Change to Accept
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => recordDoctorDecision("needs_phone_consult")}
+                                disabled={doctorDeciding !== null}
+                              >
+                                {doctorDeciding === "needs_phone_consult" && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                                Needs Phone Consult
+                              </Button>
+                            </>
+                          )}
+                        </div>
+                      )}
+                      {doctorDecisionError && <p className="mt-2 text-xs text-destructive">{doctorDecisionError}</p>}
+                    </>
+                  )}
                 </div>
               ) : (
                 canDoctorDecide &&
@@ -739,11 +907,15 @@ export function LeadDrawer({
                     (s) =>
                       (s.id !== "lost" || form.stage === "lost") &&
                       (s.id !== "staff" || isAdmin || form.stage === "staff"),
-                  ).map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.label}
-                    </option>
-                  ))}
+                  ).map((s) => {
+                    const held = heldMove(enquiry, s.id);
+                    return (
+                      <option key={s.id} value={s.id} disabled={held !== null}>
+                        {s.label}
+                        {held ? ` (${HOLD_OPTION_NOTE[held]})` : ""}
+                      </option>
+                    );
+                  })}
                 </Select>
               </Field>
               <Field label="Owner">
@@ -887,16 +1059,34 @@ export function LeadDrawer({
                   }
                 />
               </Field>
-              <Field label="Quoted price (INR)">
-                <Input
-                  type="number"
-                  value={form.quotedPriceINR}
-                  placeholder="e.g. 98000"
-                  disabled={!canWorkLeads}
-                  onChange={(e) =>
-                    setForm((f) => ({ ...f, quotedPriceINR: e.target.value }))
-                  }
-                />
+              {/* One currency for the whole lead — it governs the per-day
+                  rate and the stay total below as well, which is why it sits
+                  on the quote rather than being repeated on each amount. */}
+              <Field label="Quoted price">
+                <div className="flex gap-2">
+                  <Select
+                    value={form.currency}
+                    disabled={!canWorkLeads}
+                    onChange={(e) => setForm((f) => ({ ...f, currency: e.target.value }))}
+                    className="w-32 shrink-0"
+                    title="Applies to every amount on this lead"
+                  >
+                    {CURRENCIES.map((c) => (
+                      <option key={c} value={c}>
+                        {currencyLabel(c)}
+                      </option>
+                    ))}
+                  </Select>
+                  <Input
+                    type="number"
+                    value={form.quotedPriceINR}
+                    placeholder={form.currency === "INR" ? "e.g. 98000" : "e.g. 1200"}
+                    disabled={!canWorkLeads}
+                    onChange={(e) =>
+                      setForm((f) => ({ ...f, quotedPriceINR: e.target.value }))
+                    }
+                  />
+                </div>
               </Field>
               {/* Booking detail — every field optional, and independent of the
                   others. Grouped in its own box because these only become
@@ -976,7 +1166,10 @@ export function LeadDrawer({
                       onChange={(e) => setForm((f) => ({ ...f, roomCount: e.target.value }))}
                     />
                   </Field>
-                  <Field label="Price/day (INR)">
+                  {/* No currency in the label: it is chosen once, on the
+                      quote above, and the stay total below renders in it. A
+                      second mention here only invites the two to disagree. */}
+                  <Field label="Price/day">
                     <Input
                       type="number"
                       min={0}
@@ -990,11 +1183,34 @@ export function LeadDrawer({
                 {bookingTotal != null && (
                   <p className="text-xs text-muted-foreground">
                     Total for the stay:{" "}
-                    <span className="font-medium text-foreground">{formatINR(bookingTotal)}</span>
+                    <span className="font-medium text-foreground">
+                      {formatMoney(bookingTotal, form.currency)}
+                    </span>
                   </p>
                 )}
               </div>
-              <Field label="Notes">
+              <GuestStays guestId={enquiry.guest.id} />
+              <GuestHistory guestId={enquiry.guest.id} />
+              {/* Intake notes arrive from the lead-ad forms as a block of
+                  Q&A — several lines of it. The inline box shows about four
+                  and scrolls, which is fine for a glance and miserable for
+                  reading or editing, so anything longer offers the room. */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                    Notes
+                  </span>
+                  {isLongNote(form.intakeNotes) && (
+                    <button
+                      type="button"
+                      onClick={() => setNotesOpen(true)}
+                      className="flex items-center gap-1 text-xs font-medium text-brand-700 hover:underline"
+                      title="Open the notes in a bigger window"
+                    >
+                      <Maximize2 className="h-3 w-3" /> Expand
+                    </button>
+                  )}
+                </div>
                 <Textarea
                   value={form.intakeNotes}
                   placeholder="Optional — context captured at intake (e.g. lead form answers) or anything else worth keeping on the ticket itself, separate from the remarks timeline."
@@ -1004,13 +1220,28 @@ export function LeadDrawer({
                   }
                   className="min-h-[80px]"
                 />
-              </Field>
+              </div>
               <div className="grid grid-cols-2 gap-3 rounded-lg bg-secondary/50 p-3 text-sm">
-                <Meta label="Source" value={enquiry.source} />
+                {canWorkLeads ? (
+                  <Field label="Source">
+                    <Select value={form.sourceKey} onChange={(e) => setForm((f) => ({ ...f, sourceKey: e.target.value }))}>
+                      {/* The lead's own source, when it is not one of those offered. */}
+                      {!isOfferedSource(leadSourceKey(enquiry)) && (
+                        <option value={leadSourceKey(enquiry)}>{leadSourceLabel(enquiry)}</option>
+                      )}
+                      <SourceOptions websiteLabel="Website (other)" />
+                    </Select>
+                  </Field>
+                ) : (
+                  <Meta label="Source" value={leadSourceLabel(enquiry)} />
+                )}
                 <Meta label="Age group" value={g.ageGroup ?? "—"} />
                 <Meta label="Gender" value={g.gender ?? "—"} />
                 <Meta label="City" value={g.city ?? "—"} />
-                <Meta label="Current quote" value={formatINR(enquiry.quotedPriceINR)} />
+                <Meta
+                  label="Current quote"
+                  value={formatMoney(enquiry.quotedPriceINR, enquiry.currency)}
+                />
                 <Meta
                   label="Preferred check-in"
                   value={
@@ -1110,6 +1341,12 @@ export function LeadDrawer({
                     </Button>
                   </div>
                   {draftNote && <p className="text-xs text-muted-foreground">{draftNote}</p>}
+                  {remarkNotice && (
+                    <p className="flex items-center gap-1.5 text-xs text-emerald-700">
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                      {remarkNotice}
+                    </p>
+                  )}
                   <p className="text-xs text-muted-foreground">
                     Both go on the activity timeline. A <strong>remark</strong> is the lead&rsquo;s working record and
                     appears in the Cresent report; a <strong>comment</strong> is internal and is left out of it. Attach a
@@ -1352,13 +1589,45 @@ export function LeadDrawer({
             it. formatIST pins this to Asia/Kolkata regardless of the viewer's
             own clock — see lib/utils. */}
         {formatIST(enquiry.createdAt, { dateStyle: "medium", timeStyle: "short" })}
+        {" · "}
+        {enquiry.assignedToName ? (
+          <>
+            Assigned to <span className="font-medium">{enquiry.assignedToName}</span>
+          </>
+        ) : (
+          <span className="font-medium">Unassigned</span>
+        )}
       </div>
     </Sheet>
 
-    {/* The Dialog primitive owns Esc/Tab here. The old hand-rolled `fixed
-        inset-0` div let Esc bubble to the Sheet's capture-phase listener, which
-        closed the whole drawer (losing unsaved Details edits), and Tab walked
-        into the drawer behind it. */}
+    {/* The Dialog primitive owns Esc/Tab for every dialog below. The old
+        hand-rolled `fixed inset-0` div let Esc bubble to the Sheet's
+        capture-phase listener, which closed the whole drawer (losing unsaved
+        Details edits), and Tab walked into the drawer behind it. */}
+    <Dialog
+      open={notesOpen}
+      onClose={() => setNotesOpen(false)}
+      title="Notes"
+      className="md:max-w-2xl"
+    >
+      {/* The same state as the inline box — typing here IS typing there, and
+          closing keeps whatever is in it. Saving is still the drawer's Save
+          button, so this cannot leave a half-saved note behind. */}
+      <div className="flex h-[70dvh] flex-col gap-3 p-4">
+        <Textarea
+          value={form.intakeNotes}
+          disabled={!canWorkLeads}
+          onChange={(e) => setForm((f) => ({ ...f, intakeNotes: e.target.value }))}
+          className="min-h-0 flex-1"
+        />
+        <div className="flex shrink-0 justify-end">
+          <Button variant="outline" onClick={() => setNotesOpen(false)}>
+            Close
+          </Button>
+        </div>
+      </div>
+    </Dialog>
+
     <Dialog
       open={confirmingDelete}
       onClose={() => setConfirmingDelete(false)}
@@ -1381,8 +1650,22 @@ export function LeadDrawer({
               <p className="font-medium text-destructive">Hard delete — permanent</p>
               <p className="mt-0.5 text-xs text-muted-foreground">
                 Permanently deletes the ticket along with its remarks and follow-up tasks.
-                Cannot be undone. Calls, messages and documents stay on the guest&apos;s
-                record — just no longer linked to this lead.
+                Cannot be undone.
+              </p>
+              <p className="mt-2 text-xs text-foreground">
+                Also deletes all of this for {g.fullName},{" "}
+                <span className="font-medium">including from their other leads</span>:
+              </p>
+              <ul className="mt-1 list-inside list-disc text-xs text-muted-foreground">
+                {Object.values(LEAD_HARD_DELETE_DESTROYS).map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+              <p className="mt-2 text-xs text-muted-foreground">
+                Kept: their contact details and any block, other lead tickets with their remarks
+                and tasks, pre-arrival records, and clinical forms with attached files. Their
+                guest tags (except a block) and AI return insight are cleared. A record of who
+                deleted the lead is saved, and earlier records like it are kept.
               </p>
             </div>
           </div>
@@ -1470,8 +1753,9 @@ function TimelineAttachment({
 }) {
   const [overlay, setOverlay] = useState(false);
   const inline = `/api/files/${attachment.id}?inline=1`;
+  const tooLarge = isImageTooLargeToShow(attachment.mimeType, attachment.sizeBytes);
 
-  if (attachment.mimeType.startsWith("image/")) {
+  if (attachment.mimeType.startsWith("image/") && !tooLarge) {
     return (
       <>
         <button type="button" onClick={() => setOverlay(true)} className="mt-1.5 block w-fit" title={attachment.filename}>
@@ -1510,10 +1794,30 @@ function TimelineAttachment({
       className="mt-1.5 flex max-w-xs items-center gap-2 rounded-md border border-border bg-secondary/40 px-2.5 py-1.5 text-xs hover:bg-secondary/70"
     >
       <FileText className="h-4 w-4 shrink-0 text-brand-600" />
-      <span className="min-w-0 truncate">{attachment.filename}</span>
+      <span className="min-w-0">
+        <span className="block truncate">{attachment.filename}</span>
+        {/* On its own line: beside the name, a phone had room for neither. */}
+        {tooLarge && (
+          <span className="block text-[11px] text-muted-foreground">
+            {megabytes(attachment.sizeBytes)}, too large to preview
+          </span>
+        )}
+      </span>
       <Download className="ml-auto h-3.5 w-3.5 shrink-0 text-muted-foreground" />
     </a>
   );
+}
+
+/**
+ * Worth offering more room for.
+ *
+ * Four lines is what the inline box shows before it starts scrolling, so the
+ * Expand link appears exactly when the box has stopped showing the whole
+ * note — wrapping included, not just hard line breaks.
+ */
+function isLongNote(text: string): boolean {
+  if (!text) return false;
+  return text.split("\n").length > 4 || text.length > 240;
 }
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
@@ -1525,6 +1829,10 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
       {children}
     </label>
   );
+}
+
+function isOfferedSource(key: string): boolean {
+  return Object.hasOwn(CHANNEL_NAMES, key) || FORM_SOURCE_OPTIONS.some(([value]) => value === key);
 }
 
 function Meta({ label, value }: { label: string; value: string }) {

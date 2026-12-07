@@ -1,6 +1,6 @@
 /**
  * GET /api/reports/cresent?week=YYYY-MM-DD | from=YYYY-MM-DD&to=YYYY-MM-DD
- *                          [&tags=a,b][&format=csv]
+ *                          [&tags=a,b][&format=csv][&includeDeleted=1]
  *
  * The Cresent report for one week or any range of days, built live. Tags default to the saved ones, so
  * the page can preview an unsaved selection without touching the schedule.
@@ -29,7 +29,9 @@ export async function GET(req: NextRequest) {
       ? (sp.get("tags") ?? "").split(",").map((t) => t.trim()).filter(Boolean).slice(0, 30)
       : (await getCresentSettings()).tags;
 
-    const report = await buildCresentReport(range, tags);
+    // Off unless asked for, so the weekly scheduled send is unaffected.
+    const includeDeleted = sp.get("includeDeleted") === "1";
+    const report = await buildCresentReport(range, tags, { includeDeleted });
     if (sp.get("format") !== "csv") return ok(report);
 
     const csv = cresentCsv(report);

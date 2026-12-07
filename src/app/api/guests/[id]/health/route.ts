@@ -3,7 +3,16 @@ import { handle, ok, requireSession, ApiError } from "@/lib/api";
 import { can } from "@/lib/rbac";
 import { prisma } from "@/lib/prisma";
 import { encryptJson, decryptJson } from "@/lib/crypto";
-import { healthRecordSchema, emptyHealthRecord, type HealthRecord } from "@/lib/health";
+import {
+  healthRecordSchema,
+  emptyHealthRecord,
+  isFrozenRecord,
+  carePlanOf,
+  changedOutsideCarePlan,
+  type HealthRecord,
+  type FormEmail,
+} from "@/lib/health";
+import { parseFormEmail, formContactDetails } from "@/lib/medical-form-parser";
 import { logger } from "@/lib/logger";
 import { unflagIfNoLongerDuplicate } from "@/lib/health-ingest";
 
@@ -17,12 +26,16 @@ export const dynamic = "force-dynamic";
  * never leaves these handlers — it's AES-256-GCM encrypted at rest and the
  * Activity log records *that* a change happened, never the contents.
  *
- * A guest can have SEVERAL records: one per screening form, because a family
- * shares a phone number and Guest.phone is unique (see HealthProfile's own
- * note). PUT and DELETE therefore address a record by `?recordId=`, and only
- * fall back to "the one record" when there is exactly one to be unambiguous
+ * A guest can have SEVERAL records: one per form, because a family shares a
+ * phone number and Guest.phone is unique (see HealthProfile's own note). PUT
+ * and DELETE therefore address a record by `?recordId=`, and only fall back to
+ * "the one pre-arrival record" when there is exactly one to be unambiguous
  * about. Guessing which of a family's records to overwrite is precisely the
- * bug this shape exists to prevent.
+ * bug this shape exists to prevent. A complimentary consultation record is
+ * only ever written by its id.
+ *
+ * A pre-arrival record that came by email is frozen (see isFrozenRecord): PUT
+ * changes its care plan and nothing else.
  */
 
 /** Decrypt one row into a record, never throwing — a legacy blob that no
@@ -31,6 +44,7 @@ function decodeProfile(profile: {
   id: string;
   subjectName: string | null;
   hasDuplicate: boolean;
+  complimentary: boolean;
   updatedAt: Date;
   encryptedData: Uint8Array;
   iv: Uint8Array;
@@ -39,6 +53,7 @@ function decodeProfile(profile: {
   id: string;
   subjectName: string | null;
   hasDuplicate: boolean;
+  complimentary: boolean;
   updatedAt: string;
   record: HealthRecord;
   schemaMismatch: boolean;
@@ -57,6 +72,7 @@ function decodeProfile(profile: {
       id: profile.id,
       subjectName: profile.subjectName,
       hasDuplicate: profile.hasDuplicate,
+      complimentary: profile.complimentary,
       updatedAt: profile.updatedAt.toISOString(),
       record: emptyHealthRecord(),
       schemaMismatch: false,
@@ -74,6 +90,7 @@ function decodeProfile(profile: {
     id: profile.id,
     subjectName: profile.subjectName,
     hasDuplicate: profile.hasDuplicate,
+    complimentary: profile.complimentary,
     updatedAt: profile.updatedAt.toISOString(),
     record: parsed.success ? parsed.data : emptyHealthRecord(),
     schemaMismatch: !parsed.success,
@@ -84,8 +101,8 @@ function decodeProfile(profile: {
 /**
  * Resolve which record a write targets.
  *
- * `recordId` wins. With none, exactly one record is unambiguous and zero
- * means "create". More than one and we refuse rather than pick: overwriting
+ * `recordId` wins. With none, exactly one pre-arrival record is unambiguous and
+ * zero means "create". More than one and we refuse rather than pick: overwriting
  * a sibling's medical history because the caller did not say which is the
  * failure this whole model was reshaped to avoid.
  */
@@ -98,11 +115,11 @@ async function resolveTargetRecord(
       where: { id: recordId, guestId },
       select: { id: true },
     });
-    if (!byId) throw new ApiError("NOT_FOUND", "Health record not found for this guest", 404);
+    if (!byId) throw new ApiError("NOT_FOUND", "Pre-arrival record not found for this guest", 404);
     return byId;
   }
   const all = await prisma.healthProfile.findMany({
-    where: { guestId },
+    where: { guestId, complimentary: false },
     select: { id: true },
     orderBy: { createdAt: "asc" },
   });
@@ -110,8 +127,34 @@ async function resolveTargetRecord(
   if (all.length === 1) return all[0];
   throw new ApiError(
     "AMBIGUOUS_RECORD",
-    "This guest has more than one health record — say which one with ?recordId=.",
+    "This guest has more than one pre-arrival record — say which one with ?recordId=.",
     400,
+  );
+}
+
+/** The form emails behind the frozen records, by Message-ID. */
+async function formEmails(
+  profiles: { complimentary: boolean; sourceMessageId: string | null }[],
+): Promise<Map<string, FormEmail>> {
+  const ids = profiles.filter(isFrozenRecord).map((p) => p.sourceMessageId as string);
+  if (!ids.length) return new Map();
+  const messages = await prisma.message.findMany({
+    where: { messageId: { in: ids } },
+    select: { messageId: true, subject: true, body: true, createdAt: true },
+  });
+  return new Map(
+    messages.map((m) => {
+      const form = parseFormEmail(m.subject, m.body);
+      return [
+        m.messageId as string,
+        {
+          subject: m.subject,
+          receivedAt: m.createdAt.toISOString(),
+          text: m.body,
+          details: form ? formContactDetails(form.contact) : [],
+        },
+      ];
+    }),
   );
 }
 
@@ -123,32 +166,38 @@ export async function GET(
   return handle(async () => {
     const ctx = await requireSession();
     if (!can(ctx.roles, "health.view")) {
-      throw new ApiError("FORBIDDEN", "Health records are Doctor/Admin only", 403);
+      throw new ApiError("FORBIDDEN", "Pre-arrival records are Doctor/Admin only", 403);
     }
     const profiles = await prisma.healthProfile.findMany({
       where: { guestId: params.id },
       orderBy: { createdAt: "asc" },
     });
 
-    const records = profiles.map(decodeProfile);
+    const emails = await formEmails(profiles);
+    const records = profiles.map((p) => ({
+      ...decodeProfile(p),
+      frozen: isFrozenRecord(p),
+      formEmail: (p.sourceMessageId && emails.get(p.sourceMessageId)) || null,
+    }));
     // A decrypt failure is a real key/integrity problem and must not be
     // quietly rendered as an empty record the doctor might then save over.
     if (records.length && records.every((r) => r.decryptFailed)) {
       throw new ApiError(
         "DECRYPT_FAILED",
-        "Could not decrypt the health record (check HEALTH_ENCRYPTION_KEY).",
+        "Could not decrypt the pre-arrival record (check HEALTH_ENCRYPTION_KEY).",
         500,
       );
     }
 
+    const first = records.find((r) => !r.complimentary);
     return ok({
       records: records.map(({ decryptFailed: _ignored, ...r }) => r),
       // Kept for callers that predate multiple records per guest; always the
-      // first record, which for a single-record guest is the only one.
-      exists: records.length > 0,
-      record: records[0]?.record ?? emptyHealthRecord(),
-      updatedAt: records[0]?.updatedAt ?? null,
-      schemaMismatch: records[0]?.schemaMismatch ?? false,
+      // first pre-arrival record, the one a write with no recordId lands on.
+      exists: Boolean(first),
+      record: first?.record ?? emptyHealthRecord(),
+      updatedAt: first?.updatedAt ?? null,
+      schemaMismatch: first?.schemaMismatch ?? false,
     });
   });
 }
@@ -163,7 +212,7 @@ export async function PUT(
     // Writing is a separate permission from reading: Viewer can open a record
     // but must not be able to replace one. These used to share health.view.
     if (!can(ctx.roles, "health.edit")) {
-      throw new ApiError("FORBIDDEN", "Editing health records is Doctor/Admin only", 403);
+      throw new ApiError("FORBIDDEN", "Editing pre-arrival records is Doctor/Admin only", 403);
     }
 
     const guest = await prisma.guest.findFirst({
@@ -181,31 +230,51 @@ export async function PUT(
     const existing = target
       ? await prisma.healthProfile.findUnique({ where: { id: target.id } })
       : null;
+    const frozen = existing ? isFrozenRecord(existing) : false;
+    let stored: unknown;
+    let storedRecord: HealthRecord | null = null;
     if (existing) {
-      let existingParsesOk = false;
       try {
-        const dec = decryptJson({
+        stored = decryptJson({
           ciphertext: Buffer.from(existing.encryptedData),
           iv: Buffer.from(existing.iv),
           authTag: Buffer.from(existing.authTag),
         });
-        existingParsesOk = healthRecordSchema.safeParse(dec).success;
+        const parsed = healthRecordSchema.safeParse(stored);
+        storedRecord = parsed.success ? parsed.data : null;
       } catch {
-        existingParsesOk = false;
+        storedRecord = null;
       }
-      const acknowledged =
-        req.nextUrl.searchParams.get("acknowledgeSchemaMismatch") === "true";
-      if (!existingParsesOk && !acknowledged) {
-        throw new ApiError(
-          "SCHEMA_MIGRATION_REQUIRED",
-          "This health record was saved in an older format. Review it and confirm before replacing it.",
-          409,
-        );
+      if (!storedRecord) {
+        // Replacing a frozen record is never on offer, acknowledged or not.
+        if (frozen) {
+          throw new ApiError(
+            "RECORD_FROZEN",
+            "This record was received by email and cannot be read by the editor, so it cannot be changed.",
+            409,
+          );
+        }
+        if (req.nextUrl.searchParams.get("acknowledgeSchemaMismatch") !== "true") {
+          throw new ApiError(
+            "SCHEMA_MIGRATION_REQUIRED",
+            "This pre-arrival record was saved in an older format. Review it and confirm before replacing it.",
+            409,
+          );
+        }
       }
     }
 
     const record = healthRecordSchema.parse(await req.json());
-    const blob = encryptJson(record);
+    // Refused rather than quietly dropped: "saved" must not be said of a change
+    // that was thrown away.
+    if (frozen && changedOutsideCarePlan(storedRecord!, record).length) {
+      throw new ApiError(
+        "RECORD_FROZEN",
+        "Only the care plan can be changed on a record received by email. Reload the page and try again.",
+        409,
+      );
+    }
+    const blob = encryptJson(frozen ? { ...(stored as object), ...carePlanOf(record) } : record);
 
     // Update the record we resolved above, or start a doctor-entered one.
     // A record created here has no subject: it is about the guest, unlike a
@@ -249,7 +318,7 @@ export async function DELETE(
   return handle(async () => {
     const ctx = await requireSession();
     if (!can(ctx.roles, "health.edit")) {
-      throw new ApiError("FORBIDDEN", "Deleting health records is Doctor/Admin only", 403);
+      throw new ApiError("FORBIDDEN", "Deleting pre-arrival records is Doctor/Admin only", 403);
     }
 
     const target = await resolveTargetRecord(params.id, _req.nextUrl.searchParams.get("recordId"));
@@ -257,11 +326,11 @@ export async function DELETE(
 
     const removed = await prisma.healthProfile.delete({
       where: { id: target.id },
-      select: { subjectName: true, subjectPhone: true },
+      select: { subjectName: true, subjectPhone: true, complimentary: true },
     });
     // Deleting one of a duplicate pair may leave the survivor alone, in which
     // case its flag is now a lie. Recomputed rather than left stale.
-    await unflagIfNoLongerDuplicate(removed.subjectName, removed.subjectPhone);
+    await unflagIfNoLongerDuplicate(removed.subjectName, removed.subjectPhone, removed.complimentary);
 
     await prisma.activity.create({
       data: {

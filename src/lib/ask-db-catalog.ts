@@ -14,6 +14,7 @@
  * should become reachable. Every table named here must appear there too;
  * ask-db-catalog.test.ts holds the two in step.
  */
+import { WEBSITE_FORMS } from "./website-forms";
 interface TableDoc {
   name: string;
   what: string;
@@ -25,7 +26,7 @@ const TABLES: TableDoc[] = [
     name: "Enquiry",
     what: "one lead card on the pipeline board. THE table for anything about leads.",
     columns:
-      'id, "guestId", stage, source, "assignedToName", "assignedToSub", "campaignLabel", tags text[], "lostReason", "quotedPriceINR", "stayDays", "roomCount", "pricePerDayINR", "preferredCheckIn", "aiScore", "needsAttention", "externalRef", "intakeNotes", "lastActivityAt", "createdAt", "updatedAt", "lostAt", "deletedAt", "packageId", "doctorDecision"',
+      'id, "guestId", stage, source, "websiteForm", "assignedToName", "assignedToSub", "campaignLabel", tags text[], "lostReason", currency, "quotedPriceINR", "stayDays", "roomCount", "pricePerDayINR", "preferredCheckIn", "aiScore", "needsAttention", "externalRef", "intakeNotes", "lastActivityAt", "createdAt", "updatedAt", "lostAt", "deletedAt", "packageId", "doctorDecision", "consultationDoneAt"',
   },
   {
     name: "Guest",
@@ -52,7 +53,7 @@ const TABLES: TableDoc[] = [
       'id, "enquiryId", "guestId", "actorSub", "actorName", "actorRole", "actionType" (stage_change | note | message_sent | task_created | task_completed | doc_upload | assign | created | consent), metadata jsonb, "createdAt"',
   },
   { name: "Note", what: "remarks a rep typed on a lead.", columns: 'id, "enquiryId", "authorSub", "authorName", "authorRole", body, "createdAt"' },
-  { name: "Task", what: "follow-ups on a lead.", columns: 'id, "enquiryId", title, "dueAt", status (open|done|cancelled), kind (follow_up|doctor_review|deletion_approval|payment_pending), "assignedToSub", "createdBy", "createdAt"' },
+  { name: "Task", what: "follow-ups on a lead.", columns: 'id, "enquiryId", title, "dueAt", status (open|done|cancelled), kind (follow_up|doctor_review|deletion_approval|payment_pending|remark_followup), "assignedToSub", "createdBy", "createdAt"' },
   { name: "Tag", what: "the tag vocabulary. Tags actually ON a lead are Enquiry.tags.", columns: "id, value, category, \"createdAt\"" },
   { name: "Package", what: "programmes that can be sold.", columns: 'id, name, category, "durationDays", "basePriceINR", "isActive"' },
   { name: "Membership", what: "memberships a guest holds.", columns: 'id, "guestId", "planName", "startDate", "expiryDate", "creditsTotal", "creditsUsed", status' },
@@ -79,7 +80,8 @@ const TABLES: TableDoc[] = [
 ];
 
 const ENUMS = `stage (EnquiryStage): new_lead, contacted, rnr, qualified, pricing_shared, doctor_consultation, payment_received, booking_confirmed, converted, staff, non_leads, lost
-source (LeadSource): website_form, whatsapp, instagram, facebook, referral, walk_in, phone, email, other
+  ('contacted' is RETIRED — it is no longer a board column and no live lead is in it. It appears only in old Activity rows, so it is fine to see in history and wrong to suggest as a current stage.)
+source (LeadSource): website_form, whatsapp, instagram, facebook, referral, walk_in, phone, email, pre_arrival, complimentary, add_on, google_search, other
   ('google_sheets' is also a valid value of this enum, but NOT ONE ROW in the database has it. Never put source = 'google_sheets' in a query — it always returns zero. Leads from the Google Sheets are instagram/facebook rows with an "externalRef", as the rule below says.)
 Message.channel: whatsapp, email, sms   Message.direction / Call.direction: inbound, outbound
 Call.status: initiated, ringing, connected, completed, no_answer, failed, voicemail`;
@@ -94,9 +96,12 @@ const RULES = `HOW THIS DATABASE WORKS
     "the 60 number" = '+918712623060'
     "the 52 number" = '+918977766852'
   So messages sent from 61 = "Message" WHERE channel = 'whatsapp' AND direction = 'outbound' AND "fromEmail" = '+918712623061'.
+- Website leads are "Enquiry" rows with source 'website_form'. "websiteForm" says which form each came from, as one of: ${WEBSITE_FORMS.map((f) => f.id).join(", ")} (NULL when not on record). Break website leads down by that column.
+- Leads opened by the pre-booking medical screening form have source 'pre_arrival'; leads opened by the complimentary doctor consultation form have source 'complimentary' (shown to staff as "Complimentary DC Form"). Neither is counted as 'email'. Staff can change a lead's source by hand.
 - Leads from the Meta lead ads — the ones that land in the Google Sheets and are pushed in from there — are "Enquiry" rows with source 'instagram' or 'facebook' AND "externalRef" IS NOT NULL ("externalRef" is the Meta lead id, which only those rows carry). Their campaign is "campaignLabel". The enum value 'google_sheets' exists but is not used in practice, so do NOT filter on it; use the instagram/facebook + "externalRef" test instead. How the sheet CHECK itself performed is "SheetCheckRun".
 - Voice notes are Message rows with a transcript; call recordings are "Call"."recordingUrl".
 - Counting people vs leads: count(*) counts leads; count(DISTINCT "guestId") counts people.
+- MONEY IS NOT ALWAYS RUPEES. "quotedPriceINR" and "pricePerDayINR" keep an INR suffix for historical reasons only; what they are actually in is "Enquiry".currency ('INR' | 'USD' | 'EUR' | 'GBP', default 'INR'). NEVER sum or average them across currencies — a total that adds dollars to rupees is confidently wrong. Either filter to one currency, or GROUP BY currency and return a row per currency. Say which currency a figure is in. "Package"."basePriceINR" IS always rupees — the catalogue is priced in one currency.
 - TAGS LIVE IN TWO PLACES AND IT MATTERS. A tag staff put on someone — 'detox', 'mini-detox', 'high-intent', 'nri' — is on "Enquiry".tags. "Guest".tags holds machine-written ones: the WhatsApp lines they have talked on ('wa:918712623061'), 'failed', 'blocked', and the broadcast audience lists ('camp-pre-midaug-a-to-c'). So "guests with the tag detox" means: join "Enquiry" and filter "Enquiry".tags — filtering "Guest".tags for it matches nobody. Test membership with 'detox' = ANY(e.tags).
 - "Sent a message" means direction = 'outbound' (from us). "They replied" or "heard back" means direction = 'inbound' (from the guest). Getting these the wrong way round answers the opposite question and usually returns zero rows, so read the question twice.
 

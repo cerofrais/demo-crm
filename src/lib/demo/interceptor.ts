@@ -3,6 +3,7 @@
 import { handleMockRequest } from "./api-router";
 import { demoDownload } from "./ext-routes";
 import { demoGuestCsv, demoRecordingIndex, demoRemarkDraft } from "./ext-oct";
+import { demoDecDownload } from "./ext-dec";
 
 let installed = false;
 
@@ -25,7 +26,7 @@ export function installDemoFetchInterceptor() {
       const a = (ev.target as Element | null)?.closest?.("a[href^='/api/']") as HTMLAnchorElement | null;
       if (!a) return;
       const href = a.getAttribute("href")!;
-      const file = demoRecordingIndex(href) ?? demoDownload(href);
+      const file = demoDecDownload(href) ?? demoRecordingIndex(href) ?? demoDownload(href);
       if (!file) return;
       ev.preventDefault();
       const blobUrl = URL.createObjectURL(new Blob([file.text], { type: "text/csv" }));

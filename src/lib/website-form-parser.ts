@@ -22,6 +22,9 @@
 
 export interface WebsiteFormLead {
   fullName: string;
+  /** From the Mr/Ms/Mrs/Miss the form sends in front of the name. Taken as
+   *  submitted, though the site's form arrives with "Mr" already selected. */
+  gender?: "male" | "female";
   email: string | null;
   phone: string | null;
   age: number | null;
@@ -39,11 +42,35 @@ export interface WebsiteFormLead {
   program?: string | null;
   /** Bridal landing page only. */
   weddingDate?: string | null;
+  /**
+   * The Privacy Policy checkbox the site started sending with the Sample
+   * Itinerary form — "Consented: I agree to the Privacy Policy and would
+   * like to receive health and wellness updates from Trē Wellness."
+   *
+   * Recognised mainly so it STOPS: as an unknown label its text ran on into
+   * whatever field came before it, and "Looking For" arrived as the guest's
+   * answer plus the whole consent sentence. It is kept rather than discarded
+   * because it is the only record of what the guest actually agreed to.
+   */
+  privacyConsent?: string | null;
 }
 
 const FIELD_BY_NORMALIZED_LABEL: Record<string, string> = {
   pageurl: "pageUrl",
   preferredcheckindate: "checkin",
+  preferredcheckindates: "checkin",
+  // The programme landing pages word the same thing three ways. Without
+  // these the GLP-1 form's "Phone" value ran on through "Preferred Program"
+  // and "Retreat Date" to the end of the body, which left it unparseable as
+  // a number and lost the lead's phone entirely.
+  retreatdate: "checkin",
+  retreatdates: "checkin",
+  preferredprogram: "package",
+  preferredprogramme: "package",
+  // The Offers page calls the package a promotion.
+  promotionpreference: "package",
+  privacyconsent: "privacyConsent",
+  mobilenumber: "phone",
   packagepreference: "package",
   wellnessfocus: "wellnessFocus",
   lookingfor: "lookingFor",
@@ -82,15 +109,22 @@ const FIELD_BY_NORMALIZED_LABEL: Record<string, string> = {
 // alternation picks the first alternative that matches at a given position,
 // so array order is precedence order here.
 const LABEL_RE =
-  /\b(page\s*url|preferred\s*check[\s-]*in\s*date|package\s*preference|wellness\s*focus|(?:are\s*you\s*)?looking\s*for|phone(?:\s*number)?|business\s*name|company\s*name|organi[sz]ation\s*name|organi[sz]ation|designation|job\s*title|job\s*role|occupation|profession|company|business|package|message|name|age|email|city|role)\s*:/gi;
+  /\b(page\s*url|preferred\s*check[\s-]*in\s*dates?|preferred\s*program(?:me)?|promotion\s*preference|package\s*preference|privacy\s*consent|wellness\s*focus|(?:are\s*you\s*)?looking\s*for|retreat\s*dates?|mobile\s*number|phone(?:\s*number)?|business\s*name|company\s*name|organi[sz]ation\s*name|organi[sz]ation|designation|job\s*title|job\s*role|occupation|profession|company|business|package|message|name|age|email|city|role)\s*:/gi;
 
 function normalizeLabel(raw: string): string {
   return raw.toLowerCase().replace(/[\s-]+/g, "");
 }
 
-/** Strip a leading "Mr"/"Ms"/"Mrs"/"Dr" (with optional period) from a name. */
-function stripSalutation(name: string): string {
-  return name.replace(/^(mr|ms|mrs|dr)\.?\s+/i, "").trim() || name;
+const SALUTATION_RE = /^(mrs|mr|miss|ms|dr)(?:\.\s*|\s+)/i;
+
+/** Split a leading "Mr"/"Ms"/"Mrs"/"Miss"/"Dr" (with optional period) off a
+ *  name, keeping what it says about gender. "Dr" says nothing. */
+function readName(raw: string): Pick<WebsiteFormLead, "fullName" | "gender"> {
+  const title = SALUTATION_RE.exec(raw)?.[1].toLowerCase();
+  const rest = title ? raw.replace(SALUTATION_RE, "").trim() : "";
+  if (!rest) return { fullName: raw };
+  if (title === "dr") return { fullName: rest };
+  return { fullName: rest, gender: title === "mr" ? "male" : "female" };
 }
 
 /**
@@ -191,7 +225,7 @@ export function parseWebsiteFormEmail(rawText: string): WebsiteFormLead | null {
   const age = values.age ? parseInt(values.age, 10) : NaN;
 
   return {
-    fullName: stripSalutation(values.name),
+    ...readName(values.name),
     email: values.email.toLowerCase(),
     phone: values.phone ? normalizeFormPhone(values.phone) : null,
     age: Number.isFinite(age) ? age : null,
@@ -204,6 +238,7 @@ export function parseWebsiteFormEmail(rawText: string): WebsiteFormLead | null {
     wellnessFocus: values.wellnessFocus ?? null,
     message: values.message ?? null,
     pageUrl: values.pageUrl ?? null,
+    privacyConsent: values.privacyConsent ?? null,
   };
 }
 
@@ -219,6 +254,7 @@ export function formatWebsiteFormNotes(lead: WebsiteFormLead): string | undefine
   if (lead.program) lines.push(`Programme: ${lead.program}`);
   if (lead.weddingDate) lines.push(`Wedding date: ${lead.weddingDate}`);
   if (lead.pageUrl) lines.push(`Submitted via: ${lead.pageUrl}`);
+  if (lead.privacyConsent) lines.push(`Privacy consent: ${lead.privacyConsent}`);
   if (lead.message) lines.push(`Message: ${lead.message}`);
   return lines.length ? lines.join("\n") : undefined;
 }
@@ -250,13 +286,64 @@ export function formatWebsiteFormNotes(lead: WebsiteFormLead): string | undefine
  */
 export const LANDING_FORM_SUBJECT_RE = /^\s*new\s+(.+?)\s+inquiry\s*-\s*trewellness\.in\s*$/i;
 
-/** The page each programme's form lives on — the email doesn't say. */
+/**
+ * The page each programme's form lives on — the email doesn't say.
+ *
+ * These are INFERRED from the subject line, because unlike the general site
+ * forms these notifications carry no "Page URL" line at all. That makes the
+ * map the one thing here that a site rename can break: parsing is unaffected
+ * (every field is found by its label), but the "Submitted via" link written
+ * into the lead's notes would point at a page that no longer exists, and a
+ * rep clicking it gets a 404.
+ *
+ * So it has to be updated when a landing page moves. `harmonising hormones`
+ * moved to /womens-health-harmonising-hormones/ on 26 Oct 2026.
+ *
+ * A programme with no entry is handled gracefully rather than guessed at:
+ * pageUrl comes back null, the "Submitted via" line is simply absent, and
+ * the lead still records which programme it came from.
+ *
+ * Keys are matched loosely — see landingKey. The subject carries whatever
+ * wording marketing chose ("Pain Management & Sports Recovery", "Pain
+ * Management and Sports Recovery", "Pain Management Sports Recovery"), and
+ * an exact-string map would miss on an ampersand. Several keys may point at
+ * one page for the genuinely different names a page is known by.
+ */
 const LANDING_PAGE_URL: Record<string, string> = {
   "weight loss management": "https://trewellness.in/weightloss/",
   "sleep restoration": "https://trewellness.in/sleep-restoration/",
   "bridal campaign": "https://trewellness.in/bridal/",
-  "harmonising hormones": "https://trewellness.in/harmonising-hormones/",
+  "harmonising hormones": "https://trewellness.in/womens-health-harmonising-hormones/",
+  // The page was renamed to lead with "Women's Health"; the subject may
+  // follow, so both names point at it.
+  "womens health harmonising hormones": "https://trewellness.in/womens-health-harmonising-hormones/",
+  "pain management sports recovery": "https://trewellness.in/pain-management-sports-recovery/",
+  "pain management": "https://trewellness.in/pain-management-sports-recovery/",
+  "sports recovery": "https://trewellness.in/pain-management-sports-recovery/",
 };
+
+/**
+ * The map key for a programme name as the subject spells it.
+ *
+ * Punctuation and spacing are the only things that vary between the name on
+ * the page and the name in the subject — "&" vs "and", a hyphen, a stray
+ * apostrophe in "Women's". Collapsing all of it to single-spaced lowercase
+ * means one key covers every spelling of the same programme, instead of a
+ * dead link appearing the first time marketing writes an ampersand.
+ */
+function landingKey(program: string): string {
+  return program
+    .toLowerCase()
+    // Apostrophes are dropped, not turned into a space: "Women's" has to
+    // become "womens", and the general punctuation rule below would split
+    // it into "women s" instead.
+    .replace(/['\u2019]/g, "")
+    .replace(/&/g, " and ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .replace(/\band\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
 const LANDING_FIELD: Record<string, "name" | "phone" | "email" | "dates" | "program" | "wedding"> = {
   yourname: "name",
@@ -318,13 +405,14 @@ export function parseLandingPageForm(subject: string | null | undefined, rawText
     if (value && !values[found[i].field]) values[found[i].field] = value;
   }
 
-  const name = values.name ? stripSalutation(values.name) : "";
+  const { fullName: name, gender } = readName(values.name ?? "");
   const email = values.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(values.email) ? values.email.toLowerCase() : null;
   const phone = values.phone ? normalizeFormPhone(values.phone) : null;
   if (!name || (!email && !phone)) return null;
 
   return {
     fullName: name,
+    ...(gender ? { gender } : {}),
     email,
     phone,
     age: null,
@@ -336,7 +424,7 @@ export function parseLandingPageForm(subject: string | null | undefined, rawText
     lookingFor: null,
     wellnessFocus: null,
     message: null,
-    pageUrl: LANDING_PAGE_URL[program.toLowerCase()] ?? null,
+    pageUrl: LANDING_PAGE_URL[landingKey(program)] ?? null,
     program,
     weddingDate: values.wedding ?? null,
   };

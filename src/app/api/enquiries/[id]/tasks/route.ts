@@ -4,6 +4,7 @@ import { can, canMutateLeads, canViewLeadStage, canWorkLeadStage } from "@/lib/r
 import { prisma } from "@/lib/prisma";
 import { createTaskSchema } from "@/lib/validation";
 import { HOUR, DAY } from "@/lib/tasks";
+import { canViewStageNow, canWorkStageNow } from "@/lib/stage-visibility";
 
 export const dynamic = "force-dynamic";
 
@@ -22,7 +23,11 @@ export async function POST(
     // Same rule as remarks — anyone who actually works leads can leave a task
     // on it (not a bare read-only leads.view holder), still bounded by the
     // same stage-visibility rule as everything else.
-    const allowed = canMutateLeads(ctx.roles) && canWorkLeadStage(ctx.roles, enquiry.stage);
+    const allowed = await canWorkStageNow(
+      ctx.roles,
+      enquiry.stage,
+      canMutateLeads(ctx.roles) && canWorkLeadStage(ctx.roles, enquiry.stage),
+    );
     if (!allowed) throw new ApiError("FORBIDDEN", "Cannot add tasks to this lead", 403);
 
     // Lost/dead leads don't get worked further — nor do non-leads, which were
@@ -99,7 +104,7 @@ export async function GET(
       select: { stage: true },
     });
     if (!enquiry) throw new ApiError("NOT_FOUND", "Enquiry not found", 404);
-    if (!canViewLeadStage(ctx.roles, enquiry.stage)) {
+    if (!(await canViewStageNow(ctx.roles, enquiry.stage))) {
       throw new ApiError("FORBIDDEN", "No access to this lead", 403);
     }
 

@@ -31,9 +31,15 @@ export interface MedicalFormContact {
   city: string | null;
   gender: string | null;
   dateOfBirth: string | null; // ISO yyyy-mm-dd, or null if unparseable
+  /** The "Age" the form asks for beside the date of birth. */
+  statedAge?: number | null;
   /** No home on Guest or HealthRecord — surfaced via formatMedicalFormNotes(). */
   fatherSpouseName: string | null;
   heardAboutUs: string | null;
+  /** Doctor-consultation form only: when they would like the call. */
+  consultationPreference: string | null;
+  /** Sent through the complimentary doctor consultation form. */
+  complimentary?: boolean;
 }
 
 export interface MedicalFormSubmission {
@@ -49,6 +55,7 @@ type FieldKey =
   // with no home on Guest or HealthRecord — recognized purely so their text
   // doesn't bleed into whichever real field precedes them.
   | "ignore"
+  | "consultationPreference"
   | keyof HealthRecord;
 
 /** Ordered by appearance in the real form — order doesn't matter for
@@ -93,6 +100,10 @@ const LABELS: Array<{ label: string; field: FieldKey }> = [
   { label: "14) Preferred type of accommodation", field: "accommodationType" },
   { label: "Previous date of admission", field: "ignore" },
   { label: "How did you come to know about trē wellness?", field: "heardAboutUs" },
+  // Doctor-consultation form only. Sent TWICE under one wording — once for
+  // the date, once for the time — which buildSpans already folds into one
+  // field's lines rather than letting the second overwrite the first.
+  { label: "When would you like to schedule your doctor's consultation?", field: "consultationPreference" },
   { label: "Have you been to any other naturopathy / ayurveda / wellness centre before?", field: "priorWellnessExperience" },
   { label: "If yes, please mention name and duration of stay", field: "priorWellnessDetails" },
   { label: "Passport number", field: "ignore" },
@@ -131,6 +142,10 @@ const LABEL_PATTERNS = LABELS.map((l) => ({ field: l.field, regex: buildLabelPat
 const CONTACT_FIELDS = new Set<FieldKey>([
   "firstName", "lastName", "dateOfBirth", "fatherSpouseName", "gender",
   "phone", "email", "city", "heardAboutUs",
+  // Not health data, and not a HealthRecord key — listed so it is read off
+  // the contact side only and never written into the encrypted record as a
+  // field nothing there defines.
+  "consultationPreference",
 ]);
 
 // Multi-line answers (checkbox questions) keep every line as a separate array
@@ -193,59 +208,74 @@ function monthIndex(word: string): number {
   return MONTHS.findIndex((m) => m === w || (w.length >= 3 && m.startsWith(w)));
 }
 
+/** A two-digit year in a birth date is the latest one that is not in the future. */
+const fullYear = (y: string, today: Date) => {
+  if (y.length === 4) return Number(y);
+  const n = Number(y);
+  return n > today.getUTCFullYear() % 100 ? 1900 + n : 2000 + n;
+};
+
+/** A real calendar day a living guest could have been born on, or null. */
+function birthDay(year: number, month: number, day: number, today: Date): string | null {
+  const d = new Date(Date.UTC(year, month, day));
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month || d.getUTCDate() !== day) return null;
+  const yearAgo = Date.UTC(today.getUTCFullYear() - 1, today.getUTCMonth(), today.getUTCDate());
+  // This year's dates are the day the form was filled in, typed in the wrong box.
+  if (year < 1900 || d.getTime() > yearAgo) return null;
+  return d.toISOString().slice(0, 10);
+}
+
 /**
- * Parses "28th November 1995", "23/01/2000", "19-12-1974", "28/10/ 1997"
- * (stray whitespace around the separator), "29 oct 1987" (abbreviated
- * month), and "13101990" (DDMMYYYY with no separators at all) -> ISO
- * yyyy-mm-dd, or null if unparseable. Built from the numeric day/month/year
- * parts directly (Date.UTC), not by handing the string to the Date
- * constructor — a date-only string with no explicit timezone parses as
- * LOCAL midnight there, which then shifts by a day off ISO/UTC depending on
- * the server's timezone offset.
+ * A date of birth as guests type it: "28th November 1995", "29 oct 1987",
+ * "July 27, 1992", "23/01/2000", "25.03.83", "10-01-81", "28/10/ 1997",
+ * "13101990", "13/101990", or "1990-10-13" -> ISO yyyy-mm-dd, or null.
+ * Numbers are read day first (the Indian habit) unless only month first makes
+ * a date, as in "05/23/1980". A month and year alone is not a date of birth.
+ * Built from UTC parts, never by handing the string to the Date constructor,
+ * which reads a bare date as local midnight and can shift it a day.
  */
-function parseFormDate(raw: string): string | null {
-  const cleaned = raw.trim().replace(/(\d+)\s*(st|nd|rd|th)\b/i, "$1");
+export function parseBirthDate(raw: string, today: Date = new Date()): string | null {
+  const s = raw
+    .replace(/(\d)\s*(?:st|nd|rd|th)(?![a-z])/i, "$1")
+    .replace(/[>*,]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/\.$/, "");
+  let m: RegExpExecArray | null;
 
-  const named = /^(\d{1,2})\s+([a-z]+)\s+(\d{4})$/i.exec(cleaned);
-  if (named) {
-    const day = parseInt(named[1], 10);
-    const month = monthIndex(named[2]);
-    const year = parseInt(named[3], 10);
-    if (month === -1 || day < 1 || day > 31) return null;
-    return toIsoDate(year, month, day);
+  // Year first: unambiguous, and what the website's date picker sends.
+  if ((m = /^(\d{4}) ?[-/.] ?(\d{1,2}) ?[-/.] ?(\d{1,2})$/.exec(s))) return birthDay(+m[1], +m[2] - 1, +m[3], today);
+
+  // Day, month, year with any of the usual separators, or none between two of them.
+  m =
+    /^(\d{1,2}) ?[-/. ] ?(\d{1,2}) ?[-/. ] ?(\d{4}|\d{2})$/.exec(s) ??
+    /^(\d{1,2}) ?[-/.] ?(\d{2})((?:19|20)\d{2})$/.exec(s) ??
+    /^(\d{2})(\d{2}) ?[-/.]? ?((?:19|20)\d{2})$/.exec(s);
+  if (m) {
+    const [first, second] = [+m[1], +m[2]];
+    const [day, month] = second > 12 && first <= 12 ? [second, first] : [first, second];
+    return birthDay(fullYear(m[3], today), month - 1, day, today);
   }
 
-  // DD/MM/YYYY or DD-MM-YYYY — Indian convention, optional stray whitespace.
-  const numeric = /^(\d{1,2})\s*[/-]\s*(\d{1,2})\s*[/-]\s*(\d{4})$/.exec(cleaned);
-  if (numeric) {
-    const day = parseInt(numeric[1], 10);
-    const month = parseInt(numeric[2], 10) - 1;
-    const year = parseInt(numeric[3], 10);
-    if (day < 1 || day > 31 || month < 0 || month > 11) return null;
-    return toIsoDate(year, month, day);
+  if ((m = /^(\d{1,2}) ?[-/.]? ?([a-z]+) ?[-/.]? ?(\d{4}|\d{2})$/i.exec(s))) {
+    const month = monthIndex(m[2]);
+    return month === -1 ? null : birthDay(fullYear(m[3], today), month, +m[1], today);
   }
 
-  // DDMMYYYY with no separator at all.
-  const compact = /^(\d{2})(\d{2})(\d{4})$/.exec(cleaned);
-  if (compact) {
-    const day = parseInt(compact[1], 10);
-    const month = parseInt(compact[2], 10) - 1;
-    const year = parseInt(compact[3], 10);
-    if (day < 1 || day > 31 || month < 0 || month > 11) return null;
-    return toIsoDate(year, month, day);
+  if ((m = /^([a-z]+) ?[-/.]? ?(\d{1,2}) ?[-/. ] ?(\d{4})$/i.exec(s))) {
+    const month = monthIndex(m[1]);
+    return month === -1 ? null : birthDay(+m[3], month, +m[2], today);
   }
 
   return null;
 }
 
-/** Built from explicit UTC components, not the Date constructor's string
- *  parsing — a date-only string with no explicit timezone parses as LOCAL
- *  midnight there, which then shifts by a day off ISO/UTC depending on the
- *  server's timezone offset. */
-function toIsoDate(year: number, month: number, day: number): string | null {
-  const d = new Date(Date.UTC(year, month, day));
-  if (Number.isNaN(d.getTime())) return null;
-  return d.toISOString().slice(0, 10);
+/** The age beside "Date of Birth". Anchored to that label, because "age" is
+ *  also an ordinary word in the health answers. */
+function statedAge(text: string): number | null {
+  const m = /(?<![A-Za-z])Age\s*:?\s*(\d{1,3})\s*(?:years?|yrs?)?\.?\s*:?\s*(?=Date\s+of\s+Birth|DOB(?![A-Za-z]))/i.exec(text);
+  const age = m ? Number(m[1]) : 0;
+  return age >= 5 && age <= 110 ? age : null;
 }
 
 /**
@@ -366,13 +396,64 @@ function parseAllergies(fieldLines: string[]): { options: string[]; detail: stri
       }
     }
   }
-  return { options, detail: stripLeadingPrompt(text) };
+  // The doctor-consultation form writes "Food , test" — the chosen option
+  // and the free-text detail on one line, comma separated — so once the
+  // option is taken off the front a stray separator is left behind.
+  return { options, detail: stripLeadingPrompt(text).replace(/^[,;·\-\s]+/, "") };
 }
 
 /**
  * Returns null if the body doesn't contain at least a name and a phone
  * number — callers fall back to normal inbound-email handling in that case.
  */
+/**
+ * The Complimentary Doctor Consultation Request form (trewellness.in).
+ *
+ * Identified by this sentence in the BODY rather than by a subject line:
+ * unlike the screening form, we have its body format from the site's own
+ * spec but not the subject its mailer uses, and guessing one would silently
+ * send every submission down the generic path.
+ */
+export const DOCTOR_CONSULTATION_BODY_MARKER =
+  "Complimentary Doctor Consultation Request";
+
+/**
+ * Maps the doctor-consultation form's wording onto the labels the screening
+ * parser already knows, so one parser serves both.
+ *
+ * Only two rewrites are needed, and both are confined to this form:
+ *
+ *  • it sends ONE "Name" where the screening form sends "First Name" and
+ *    "Last Name". A bare "Name" anchor could never be added to the shared
+ *    label list — it would match inside "First Name", "Last Name" and
+ *    "Father/Spouse name" and corrupt every screening submission — but it is
+ *    safe here, because this form has no such labels.
+ *  • its "Preferred Check-in Dates : A To B" is the same A-to-B range the
+ *    screening form appends to the visit purpose, so it is rewritten to the
+ *    "From" the existing splitPurposeAndDates() already reads.
+ *
+ * The numbered section headings are dropped: they are not labels, so they
+ * would otherwise be swallowed into the answer before them.
+ */
+export function normalizeDoctorConsultationBody(rawText: string): string {
+  return rawText
+    // First: a forward that kept the form's bold labels reads "*Name* : …", and
+    // the asterisk between the label and its colon defeats every rewrite below.
+    .replace(/\*/g, "")
+    .replace(/\b\d+\.\s*(?:Your Information|About Your Health)\b/gi, "\n")
+    // Not the "Name" inside "First Name" / "Last Name": forms with both fields
+    // come through here too, and rewriting those loses the surname.
+    .replace(/(?<![A-Za-z/])(?<!(?:First|Last)\s+)Name\s*:/g, "First Name :")
+    .replace(/\bPreferred\s*Check[\s-]*in\s*Dates?\s*:/gi, " From ")
+    // Last, once the labels above are in screening-form wording: this form
+    // separates label from answer with " : " where the screening form uses
+    // nothing at all. The parser ignores separators and takes everything
+    // between two labels, so an unstripped colon became the first character
+    // of every single value. Spaces on both sides are required, which leaves
+    // a time like "6:00 PM" untouched.
+    .replace(/\s+:\s+/g, " ");
+}
+
 export function parseMedicalScreeningForm(rawText: string): MedicalFormSubmission | null {
   // Markdown asterisks around a label are pure decoration in every known
   // layout — stripped once up front rather than tolerated at every site
@@ -398,10 +479,14 @@ export function parseMedicalScreeningForm(rawText: string): MedicalFormSubmissio
     email: values.get("email")?.[0]?.replace(/\s*\[.*?\]\s*$/, "").toLowerCase() ?? null,
     city: values.get("city")?.[0] ?? null,
     gender: values.get("gender")?.[0]?.toLowerCase() ?? null,
+    consultationPreference: values.get("consultationPreference")?.join(" · ") ?? null,
     dateOfBirth: (() => {
-      const raw = values.get("dateOfBirth")?.[0];
-      return raw ? parseFormDate(raw) : null;
+      const lines = values.get("dateOfBirth");
+      if (!lines) return null;
+      // A long date wraps onto a second line in the email.
+      return parseBirthDate(lines.join(" ")) ?? parseBirthDate(lines[0]);
     })(),
+    statedAge: statedAge(text),
     fatherSpouseName: values.get("fatherSpouseName")?.[0] ?? null,
     heardAboutUs: (() => {
       const raw = values.get("heardAboutUs")?.[0];
@@ -465,5 +550,139 @@ export function formatMedicalFormNotes(contact: MedicalFormContact): string | un
   const lines: string[] = [];
   if (contact.fatherSpouseName) lines.push(`Father/Spouse name: ${contact.fatherSpouseName}`);
   if (contact.heardAboutUs) lines.push(`How they heard about us: ${contact.heardAboutUs}`);
+  // The doctor-consultation form's requested slot. It has no column of its
+  // own — booking the call is a human decision — so it goes where the rep
+  // reads it before making that call.
+  if (contact.consultationPreference) {
+    lines.push(`Requested consultation: ${contact.consultationPreference}`);
+  }
   return lines.length ? lines.join("\n") : undefined;
+}
+
+/** The mailer's subject is stable — anchoring on it (not sniffing the body,
+ *  which has no colons for the generic website-form label-scanner to key
+ *  off) is both simpler and more precise. */
+export const MEDICAL_FORM_SUBJECT_SUBSTRING = "Pre-Booking Guest Medical Screening Form";
+
+/**
+ * The form as it was before February 2026: ONE "Name" field where it later asked
+ * for "First Name" and "Last Name", "DOB" for "Date of Birth", and "Height" /
+ * "Weight" without their units. About a thousand emails from December 2024 to
+ * January 2026 are in this shape, and none of them parsed — which is why no
+ * health record exists for any of them.
+ *
+ * Tried only when the current labels find no name, and only on the screening
+ * form's own subject, so it cannot change how a current form is read. Rewriting
+ * the old labels into the new ones lets the one parser serve both.
+ */
+export function legacyFormLabels(text: string): string {
+  return text
+    .replace(/^\s*Name(?=\s)/, "First Name")
+    .replace(/(?<![A-Za-z/])DOB(?![A-Za-z])/g, "Date of Birth")
+    .replace(/(?<![A-Za-z(/])Height(?!\s*\()/g, "Height (in cms)")
+    .replace(/(?<![A-Za-z(/])Weight(?!\s*\()/g, "Weight (in kgs)");
+}
+
+/** "Re: …" — a reply to a form notification, not a fresh one. */
+export function isReplySubject(subject: string | null | undefined): boolean {
+  return /^\s*re\s*:/i.test(subject ?? "");
+}
+
+/** Whether an email with this subject is the screening form itself: the
+ *  mailer's notification or a forward of it, not a reply about it. */
+export function isScreeningFormSubject(subject: string | null | undefined): boolean {
+  return !isReplySubject(subject) && (subject?.includes(MEDICAL_FORM_SUBJECT_SUBSTRING) ?? false);
+}
+
+/**
+ * The form carried by an email, if it carries one: the screening form (by
+ * subject) or the complimentary doctor-consultation request (by a body
+ * phrase). Null when neither, or when the body is missing a name or a phone.
+ *
+ * Quote markers are stripped first, so a form that was FORWARDED to the shared
+ * mailbox ("Fwd: New Lead: Pre-Booking Guest Medical Screening Form") reads the
+ * same as the original — that is how front office re-sends one that was missed.
+ */
+export function parseFormEmail(subject: string | null | undefined, rawText: string): MedicalFormSubmission | null {
+  const text = rawText
+    .replace(/^[ \t]*(?:>[ \t]*)+/gm, "")
+    // Forwarding from Gmail turns a phone number into a link, which reads as
+    // "+919800000000 <+91%2098000%2000000>" or "+15085550100 <(508)%20555-0100>"
+    // in plain text. Left in, the digits doubled up, the number was rejected and
+    // the WHOLE form was dropped.
+    .replace(/[ \t]*<(?=[+(])(?:%[0-9A-Fa-f]{2}|[\d +().-])+>/g, "");
+  if (subject?.includes(MEDICAL_FORM_SUBJECT_SUBSTRING)) {
+    const submission = parseMedicalScreeningForm(text) ?? parseMedicalScreeningForm(legacyFormLabels(text));
+    if (submission) return submission;
+  }
+  if (text.includes(DOCTOR_CONSULTATION_BODY_MARKER)) {
+    const submission = parseMedicalScreeningForm(normalizeDoctorConsultationBody(text));
+    return submission && { ...submission, contact: { ...submission.contact, complimentary: true } };
+  }
+  return null;
+}
+
+/** Whether an email is the complimentary doctor consultation form (or a forward
+ *  of it), rather than the screening form or a reply about either. */
+export function isConsultationFormEmail(subject: string | null | undefined, body: string): boolean {
+  return !isReplySubject(subject) && !isScreeningFormSubject(subject) && body.includes(DOCTOR_CONSULTATION_BODY_MARKER);
+}
+
+/** The source of a lead a pre-arrival form opens. */
+export function formLeadSource(contact: Pick<MedicalFormContact, "complimentary">) {
+  return contact.complimentary ? ("complimentary" as const) : ("pre_arrival" as const);
+}
+
+/** First lines formatMedicalFormNotes and createFormLead write, and nothing
+ *  else does. */
+const FORM_LEAD_NOTES_RE =
+  /^(Father\/Spouse name:|How they heard about us:|Requested consultation:|Screening form filled in for|Shares the phone number)/;
+
+/**
+ * Whether a lead stored as `email` was in fact opened by a pre-arrival form:
+ * its first email is the form, or it has no email on it and its notes are the
+ * ones a form writes. An enquiry whose first email was something else stays an
+ * email enquiry, whatever the guest sent later.
+ */
+export function wasOpenedByForm(
+  firstEmail: { subject: string | null; body: string } | null,
+  intakeNotes: string | null,
+): boolean {
+  if (!firstEmail) return FORM_LEAD_NOTES_RE.test(intakeNotes ?? "");
+  if (isReplySubject(firstEmail.subject)) return false;
+  return isScreeningFormSubject(firstEmail.subject) || firstEmail.body.includes(DOCTOR_CONSULTATION_BODY_MARKER);
+}
+
+/** Of the leads wasOpenedByForm accepts, whether the consultation form was the
+ *  one. Only that form asks for a consultation slot, which is what a lead with
+ *  no email on it has to go by. */
+export function wasOpenedByConsultationForm(
+  firstEmail: { subject: string | null; body: string } | null,
+  intakeNotes: string | null,
+): boolean {
+  if (!wasOpenedByForm(firstEmail, intakeNotes)) return false;
+  if (!firstEmail) return /^Requested consultation:/m.test(intakeNotes ?? "");
+  return isConsultationFormEmail(firstEmail.subject, firstEmail.body);
+}
+
+/** A form's answers about the person, which live on the guest or the lead rather
+ *  than in the health record. Unanswered ones are left out. */
+export function formContactDetails(contact: MedicalFormContact): { label: string; value: string }[] {
+  const rows: [string, string | null][] = [
+    ["Name", contact.fullName],
+    [
+      "Date of birth",
+      contact.dateOfBirth &&
+        new Date(contact.dateOfBirth).toLocaleDateString("en-IN", { timeZone: "UTC", day: "numeric", month: "short", year: "numeric" }),
+    ],
+    ["Age", contact.statedAge ? String(contact.statedAge) : null],
+    ["Gender", contact.gender],
+    ["Mobile number", contact.phone],
+    ["Email", contact.email],
+    ["City", contact.city],
+    ["Father / spouse name", contact.fatherSpouseName],
+    ["How they heard about us", contact.heardAboutUs],
+    ["Requested consultation", contact.consultationPreference],
+  ];
+  return rows.flatMap(([label, value]) => (value ? [{ label, value }] : []));
 }

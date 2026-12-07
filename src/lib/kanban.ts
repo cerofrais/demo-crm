@@ -22,13 +22,6 @@ export const STAGES: StageDef[] = [
     accent: "bg-brand-300",
     badge: "bg-brand-100 text-brand-800",
   },
-  {
-    id: "contacted",
-    label: "Contacted",
-    description: "Welcome WhatsApp + email + brochure sent",
-    accent: "bg-brand-400",
-    badge: "bg-brand-100 text-brand-800",
-  },
   // These two sit ahead of RNR: a guest who asked for a call back, or one
   // being actively worked, is further along than the not-reached cycle.
   //
@@ -108,12 +101,33 @@ export const STAGES: StageDef[] = [
   },
 ];
 
-export const STAGE_MAP: Record<EnquiryStage, StageDef> = Object.fromEntries(
+/**
+ * Stages that are no longer columns, but still appear in history.
+ *
+ * `contacted` was retired from the board; the Postgres enum keeps it because
+ * 1,470 activity rows record moves into and out of it, and rewriting a
+ * lead's own timeline to hide a stage it genuinely passed through would be a
+ * lie about what happened. So the id survives for reading, and only the
+ * column is gone — nothing can be moved into it, since every picker and the
+ * move schema itself are built from STAGES.
+ */
+const RETIRED_STAGE_LABELS: Partial<Record<EnquiryStage, string>> = {
+  contacted: "Contacted",
+};
+
+/**
+ * Deliberately Partial: a retired stage has no column, so there is no
+ * StageDef for it. The cast this used to carry claimed otherwise, and the
+ * callers that read a historical lead's stage would have found `undefined`
+ * behind a type that promised a value.
+ */
+export const STAGE_MAP: Partial<Record<EnquiryStage, StageDef>> = Object.fromEntries(
   STAGES.map((s) => [s.id, s]),
-) as Record<EnquiryStage, StageDef>;
+);
 
 export const STAGE_IDS = STAGES.map((s) => s.id);
 
+/** Reads a stage for display, including one that is only in history now. */
 export function stageLabel(stage: EnquiryStage): string {
-  return STAGE_MAP[stage]?.label ?? stage;
+  return STAGE_MAP[stage]?.label ?? RETIRED_STAGE_LABELS[stage] ?? stage;
 }

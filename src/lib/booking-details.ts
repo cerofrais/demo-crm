@@ -9,7 +9,7 @@
  * a label here changes what already-written history reads like the next time
  * somebody opens the timeline.
  */
-import { formatINR } from "./utils";
+import { formatMoney } from "./currency";
 
 export type Occupancy = "single" | "double";
 export type RoomCategory = "premium" | "executive";
@@ -63,7 +63,11 @@ export function bookingTotalINR(
   return stayDays * pricePerDayINR;
 }
 
-function display(field: keyof BookingDetails, value: BookingDetails[keyof BookingDetails]): string {
+function display(
+  field: keyof BookingDetails,
+  value: BookingDetails[keyof BookingDetails],
+  currency?: string | null,
+): string {
   if (value === null || value === undefined || value === "") return "—";
   switch (field) {
     case "occupancy":
@@ -71,7 +75,7 @@ function display(field: keyof BookingDetails, value: BookingDetails[keyof Bookin
     case "roomCategory":
       return ROOM_CATEGORY_LABELS[value as RoomCategory] ?? String(value);
     case "pricePerDayINR":
-      return formatINR(value as number);
+      return formatMoney(value as number, currency);
     default:
       return String(value);
   }
@@ -88,6 +92,8 @@ function display(field: keyof BookingDetails, value: BookingDetails[keyof Bookin
 export function formatBookingChanges(
   before: BookingDetails,
   after: BookingDetailsPatch,
+  /** The lead's currency, so a rate reads in the money it was entered in. */
+  currency?: string | null,
 ): string[] {
   const fields = Object.keys(FIELD_LABELS) as (keyof BookingDetails)[];
   const changes: string[] = [];
@@ -95,7 +101,9 @@ export function formatBookingChanges(
     const next = after[field];
     if (next === undefined) continue;
     if (next === before[field]) continue;
-    changes.push(`${FIELD_LABELS[field]}: ${display(field, before[field])} -> ${display(field, next)}`);
+    changes.push(
+      `${FIELD_LABELS[field]}: ${display(field, before[field], currency)} -> ${display(field, next, currency)}`,
+    );
   }
   return changes;
 }
@@ -108,7 +116,7 @@ export function formatBookingChanges(
  * reads as the booking as it now stands instead of as a list of edits.
  * Returns null when nothing at all is set.
  */
-export function summarizeBooking(d: BookingDetails): string | null {
+export function summarizeBooking(d: BookingDetails, currency?: string | null): string | null {
   const parts: string[] = [];
   if (d.occupancy) {
     const base = `${OCCUPANCY_LABELS[d.occupancy]} occupancy`;
@@ -122,9 +130,9 @@ export function summarizeBooking(d: BookingDetails): string | null {
   }
   if (d.stayDays != null) parts.push(`${d.stayDays} day${d.stayDays === 1 ? "" : "s"}`);
   if (d.roomCount != null) parts.push(`${d.roomCount} room${d.roomCount === 1 ? "" : "s"}`);
-  if (d.pricePerDayINR != null) parts.push(`${formatINR(d.pricePerDayINR)}/day`);
+  if (d.pricePerDayINR != null) parts.push(`${formatMoney(d.pricePerDayINR, currency)}/day`);
   const total = bookingTotalINR(d.stayDays, d.pricePerDayINR);
-  if (total != null) parts.push(`${formatINR(total)} total`);
+  if (total != null) parts.push(`${formatMoney(total, currency)} total`);
   if (d.roomCategory) parts.push(ROOM_CATEGORY_LABELS[d.roomCategory]);
   return parts.length ? parts.join(" · ") : null;
 }

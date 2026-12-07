@@ -13,6 +13,7 @@ import { chatJSON } from "./provider";
 import { logAiDecision } from "./audit";
 import { aiAllowExternalHealth, isLoopbackAiBaseUrl } from "./config";
 import { llmNumber, llmString, parseLlm } from "./safety";
+import { currencySymbol } from "../currency";
 
 const SYSTEM = `You analyse past guests of Trē Wellness, an Ayurvedic wellness retreat in India.
 Given a guest's stay history, health profile and membership, produce:
@@ -66,7 +67,7 @@ export async function generateGuestInsight(guestId: string): Promise<void> {
       enquiries: {
         orderBy: { createdAt: "desc" },
         select: {
-          id: true, stage: true, createdAt: true, quotedPriceINR: true, tags: true,
+          id: true, stage: true, createdAt: true, quotedPriceINR: true, currency: true, tags: true,
           package: { select: { name: true, durationDays: true } },
           assignedToSub: true,
         },
@@ -121,7 +122,7 @@ export async function generateGuestInsight(guestId: string): Promise<void> {
     redactPhi
       ? `Guest: (identity withheld) — returning flag: ${guest.isReturning}`
       : `Guest: ${guest.fullName} (${guest.city ?? "-"}) — returning flag: ${guest.isReturning}`,
-    `Stays / bookings: ${stays.map((s) => `${s.package?.name ?? "?"} (${s.createdAt.toISOString().slice(0, 10)}, ₹${s.quotedPriceINR ?? "?"})`).join(" | ") || "none completed"}`,
+    `Stays / bookings: ${stays.map((s) => `${s.package?.name ?? "?"} (${s.createdAt.toISOString().slice(0, 10)}, ${currencySymbol(s.currency)}${s.quotedPriceINR ?? "?"})`).join(" | ") || "none completed"}`,
     `All enquiries: ${guest.enquiries.map((e) => `${e.stage}`).join(", ")}`,
     `Active memberships: ${guest.memberships.map((m) => `${m.planName} — ${m.creditsTotal - m.creditsUsed}/${m.creditsTotal} credits left, expires ${m.expiryDate.toISOString().slice(0, 10)}`).join(" | ") || "none"}`,
     `Health profile: ${health}`,

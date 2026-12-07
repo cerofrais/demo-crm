@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { Loader2, Plus, Reply, Trash2, Paperclip, X } from "lucide-react";
+import { Loader2, Pencil, Plus, Reply, Trash2, Paperclip, X } from "lucide-react";
 import { Card, Button, Input, Badge, Textarea, RichTextEditor } from "@/components/ui";
 import { uploadLibraryImage } from "@/components/messaging/upload-library-image";
 import { htmlToPlainText } from "@/lib/message-templates";
@@ -36,6 +36,7 @@ export function EmailAutoReplySection({ canManage }: { canManage: boolean }) {
   const [rules, setRules] = useState<EmailAutoReplyDTO[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -95,7 +96,18 @@ export function EmailAutoReplySection({ canManage }: { canManage: boolean }) {
         </div>
       ) : (
         <div className="space-y-2">
-          {rules.map((r) => (
+          {rules.map((r) =>
+            editingId === r.id ? (
+              <RuleForm
+                key={r.id}
+                existing={r}
+                onCancel={() => setEditingId(null)}
+                onSaved={(saved) => {
+                  setRules((rs) => rs?.map((x) => (x.id === saved.id ? saved : x)) ?? null);
+                  setEditingId(null);
+                }}
+              />
+            ) : (
             <div key={r.id} className="rounded-lg border border-border p-3">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <div className="min-w-0">
@@ -145,6 +157,14 @@ export function EmailAutoReplySection({ canManage }: { canManage: boolean }) {
                       />
                       On
                     </label>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => { setAdding(false); setEditingId(r.id); }}
+                      title="Edit this rule"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </Button>
                     <Button size="sm" variant="ghost" onClick={() => remove(r.id)}>
                       <Trash2 className="h-3.5 w-3.5 text-destructive" />
                     </Button>
@@ -152,16 +172,18 @@ export function EmailAutoReplySection({ canManage }: { canManage: boolean }) {
                 )}
               </div>
             </div>
-          ))}
+            ),
+          )}
           {rules.length === 0 && !adding && (
             <p className="py-4 text-center text-sm text-muted-foreground">
               No email auto-replies yet.
             </p>
           )}
           {adding && (
-            <NewRuleForm
+            <RuleForm
+              existing={null}
               onCancel={() => setAdding(false)}
-              onCreated={(r) => {
+              onSaved={(r) => {
                 setRules((rs) => [...(rs ?? []), r]);
                 setAdding(false);
               }}
@@ -173,26 +195,36 @@ export function EmailAutoReplySection({ canManage }: { canManage: boolean }) {
   );
 }
 
-function NewRuleForm({
+/**
+ * One form for writing a rule and for editing one.
+ *
+ * Shared on purpose: the two have to agree about what a valid rule is, and a
+ * rule edited into a shape the add form would have refused fails the same
+ * way — silently, on the next inbound email, with nobody watching.
+ */
+function RuleForm({
+  existing,
   onCancel,
-  onCreated,
+  onSaved,
 }: {
+  /** Null when writing a new rule. */
+  existing: EmailAutoReplyDTO | null;
   onCancel: () => void;
-  onCreated: (r: EmailAutoReplyDTO) => void;
+  onSaved: (r: EmailAutoReplyDTO) => void;
 }) {
-  const [mailboxId, setMailboxId] = useState("sales");
+  const [mailboxId, setMailboxId] = useState(existing?.mailboxId ?? "sales");
   // One term per line rather than comma-separated: a term can be a URL, and
   // URLs contain commas often enough that splitting on them would quietly
   // break a rule.
-  const [subjectTermsText, setSubjectTermsText] = useState("");
-  const [bodyTermsText, setBodyTermsText] = useState("");
-  const [termMatch, setTermMatch] = useState<"any" | "all">("any");
-  const [subject, setSubject] = useState("");
-  const [replyText, setReplyText] = useState("");
-  const [tagOnMatch, setTagOnMatch] = useState("");
+  const [subjectTermsText, setSubjectTermsText] = useState(toText(existing?.subjectTerms));
+  const [bodyTermsText, setBodyTermsText] = useState(toText(existing?.bodyTerms));
+  const [termMatch, setTermMatch] = useState<"any" | "all">(existing?.termMatch ?? "any");
+  const [subject, setSubject] = useState(existing?.subject ?? "");
+  const [replyText, setReplyText] = useState(existing?.replyText ?? "");
+  const [tagOnMatch, setTagOnMatch] = useState(existing?.tagOnMatch ?? "");
   // Several files, unlike WhatsApp's single attachment — an email can
   // reasonably carry a brochure and a rate card at once.
-  const [files, setFiles] = useState<LibraryFile[]>([]);
+  const [files, setFiles] = useState<LibraryFile[]>(existing?.attachments ?? []);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -200,18 +232,20 @@ function NewRuleForm({
     if (!htmlToPlainText(replyText)) return;
     setSaving(true);
     setError(null);
+    const body = {
+      subjectTerms: toTerms(subjectTermsText),
+      bodyTerms: toTerms(bodyTermsText),
+      termMatch,
+      subject: subject.trim() || null,
+      replyText: replyText.trim(),
+      attachmentDocumentIds: files.map((f) => f.id),
+      tagOnMatch: tagOnMatch.trim() || null,
+    };
     try {
-      const created = await api.post<EmailAutoReplyDTO>("/api/admin/email-autoreplies", {
-        mailboxId,
-        subjectTerms: toTerms(subjectTermsText),
-        bodyTerms: toTerms(bodyTermsText),
-        termMatch,
-        subject: subject.trim() || null,
-        replyText: replyText.trim(),
-        attachmentDocumentIds: files.map((f) => f.id),
-        tagOnMatch: tagOnMatch.trim() || null,
-      });
-      onCreated(created);
+      const saved = existing
+        ? await api.patch<EmailAutoReplyDTO>(`/api/admin/email-autoreplies/${existing.id}`, body)
+        : await api.post<EmailAutoReplyDTO>("/api/admin/email-autoreplies", { ...body, mailboxId });
+      onSaved(saved);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to save");
     } finally {
@@ -331,15 +365,20 @@ function NewRuleForm({
       <div className="mt-3 flex items-center gap-2">
         <Button size="sm" onClick={save} disabled={saving || !htmlToPlainText(replyText)}>
           {saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-          Save &amp; enable
+          {existing ? "Save changes" : "Save & enable"}
         </Button>
         <Button size="sm" variant="outline" onClick={onCancel}>
           Cancel
         </Button>
+        {/* Which mailbox answers is fixed once the rule exists — moving a
+            rule between mailboxes changes who the guest hears from, which
+            is a new rule rather than an edit of this one. */}
         <select
           value={mailboxId}
           onChange={(e) => setMailboxId(e.target.value)}
-          className="ml-auto rounded-md border border-input bg-background px-2 py-1 text-xs"
+          disabled={Boolean(existing)}
+          title={existing ? "A rule stays on the mailbox it was made for" : undefined}
+          className="ml-auto rounded-md border border-input bg-background px-2 py-1 text-xs disabled:opacity-60"
         >
           <option value="sales">Sales mailbox</option>
           <option value="doctor">Doctor mailbox</option>
@@ -347,6 +386,11 @@ function NewRuleForm({
       </div>
     </div>
   );
+}
+
+/** The stored terms, back as the editor's one-per-line text. */
+function toText(terms: string[] | undefined): string {
+  return (terms ?? []).join("\n");
 }
 
 /** Split the editor's lines into terms. Newlines, not commas: a term can be a

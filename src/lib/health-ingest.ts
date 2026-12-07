@@ -35,6 +35,8 @@ export interface FormHealthRecordInput {
   record: Partial<HealthRecord>;
   /** RFC Message-ID of the form email; the idempotency key. */
   sourceMessageId: string | null;
+  /** From the complimentary doctor consultation form. */
+  complimentary: boolean;
 }
 
 /**
@@ -52,7 +54,7 @@ export interface FormHealthRecordInput {
  * editor logs — the "never log health contents" rule applies here too.
  */
 export async function createHealthRecordFromForm(input: FormHealthRecordInput): Promise<void> {
-  const { guestId, subjectName, subjectPhone, sourceMessageId } = input;
+  const { guestId, subjectName, subjectPhone, sourceMessageId, complimentary } = input;
 
   // Idempotency first: a re-polled email must not produce a second record.
   if (sourceMessageId) {
@@ -77,6 +79,7 @@ export async function createHealthRecordFromForm(input: FormHealthRecordInput): 
       subjectName: subjectName?.trim() || null,
       subjectPhone: subjectPhone?.trim() || null,
       sourceMessageId,
+      complimentary,
       encryptedData: blob.ciphertext,
       iv: blob.iv,
       authTag: blob.authTag,
@@ -84,14 +87,14 @@ export async function createHealthRecordFromForm(input: FormHealthRecordInput): 
     select: { id: true },
   });
 
-  await flagDuplicateSubjects(subjectName, subjectPhone);
+  await flagDuplicateSubjects(subjectName, subjectPhone, complimentary);
 
   await prisma.activity.create({
     data: {
       guestId,
       actorSub: "inbound-mail",
       actorRole: "system",
-      actorName: "Medical screening form",
+      actorName: complimentary ? "Complimentary consultation form" : "Medical screening form",
       actionType: "health_update",
       // Names the subject so a rep can see WHICH family member the form was
       // for without opening the encrypted record.
@@ -111,10 +114,14 @@ export async function createHealthRecordFromForm(input: FormHealthRecordInput): 
  *
  * Only ever raises the flag. Clearing it is a human decision — merging or
  * deleting the extra record is what resolves it.
+ *
+ * Compared within one kind of form: somebody who sends a consultation form and
+ * later the screening form has filled in two different forms, not one twice.
  */
 export async function flagDuplicateSubjects(
   subjectName: string | null | undefined,
   subjectPhone: string | null | undefined,
+  complimentary: boolean,
 ): Promise<void> {
   const name = subjectName?.trim();
   const phone = subjectPhone?.trim();
@@ -123,7 +130,7 @@ export async function flagDuplicateSubjects(
   if (!name || !phone) return;
 
   const siblings = await prisma.healthProfile.findMany({
-    where: { subjectPhone: phone, subjectName: { equals: name, mode: "insensitive" } },
+    where: { subjectPhone: phone, subjectName: { equals: name, mode: "insensitive" }, complimentary },
     select: { id: true },
   });
   if (siblings.length < 2) return;
@@ -149,13 +156,14 @@ export async function flagDuplicateSubjects(
 export async function unflagIfNoLongerDuplicate(
   subjectName: string | null | undefined,
   subjectPhone: string | null | undefined,
+  complimentary: boolean,
 ): Promise<void> {
   const name = subjectName?.trim();
   const phone = subjectPhone?.trim();
   if (!name || !phone) return;
 
   const siblings = await prisma.healthProfile.findMany({
-    where: { subjectPhone: phone, subjectName: { equals: name, mode: "insensitive" } },
+    where: { subjectPhone: phone, subjectName: { equals: name, mode: "insensitive" }, complimentary },
     select: { id: true },
   });
   if (siblings.length > 1) return;

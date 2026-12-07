@@ -10,6 +10,7 @@ export const dynamic = "force-dynamic";
 const schema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   campaignLabel: z.string().trim().max(120).nullable().optional(),
+  tags: z.array(z.string().trim().min(1).max(64)).max(10).optional(),
   enabled: z.boolean().optional(),
 });
 

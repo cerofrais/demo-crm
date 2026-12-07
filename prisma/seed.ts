@@ -52,7 +52,7 @@ const sample: Array<{
   {
     fullName: "Vikram Shah", phone: "+919822222222", email: "vikram@example.com",
     city: "Mumbai", gender: "male", age: 41,
-    stage: "contacted", source: "website_form", tags: ["stress"], assignee: STAFF.reception,
+    stage: "qualified", source: "website_form", tags: ["stress"], assignee: STAFF.reception,
     needsAttention: true,
     attentionReason: "Client replied to intro email asking for a detailed programme overview and pricing.",
   },
@@ -738,13 +738,13 @@ async function main() {
       {
         enquiryId: vikram.enquiryId, guestId: vikram.guestId,
         actorSub: STAFF.reception.sub, actorRole: "RECEPTION", actorName: STAFF.reception.name,
-        actionType: "stage_change", metadata: { from: "new_lead", to: "contacted" },
+        actionType: "stage_change", metadata: { from: "new_lead", to: "qualified" },
         createdAt: daysAgo(4),
       },
       {
         enquiryId: rahul.enquiryId, guestId: rahul.guestId,
         actorSub: STAFF.manager.sub, actorRole: "MANAGER", actorName: STAFF.manager.name,
-        actionType: "stage_change", metadata: { from: "contacted", to: "qualified" },
+        actionType: "stage_change", metadata: { from: "qualified", to: "pricing_shared" },
         createdAt: daysAgo(3),
       },
       {

@@ -18,10 +18,9 @@ export default async function TasksPage() {
         title="Tasks & Reminders"
         subtitle="Your 6-2-1 follow-ups (call within 6h · 2 days · 1 week). Overdue items are flagged."
       />
-      <TasksList
-        canSeeAll={can(roles, "reports.allStaff")}
-        canRemoveDoctorTasks={can(roles, "leads.delete")}
-      />
+      {/* Who may delete which task is decided per task by the API now, not
+          by a role flag passed in here — see lib/task-delete.ts. */}
+      <TasksList canSeeAll={can(roles, "reports.allStaff")} />
     </div>
   );
 }

@@ -139,6 +139,135 @@ export async function getActivityMonitor(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Week and month — the same log, one figure per day instead of per slot
+// ---------------------------------------------------------------------------
+
+export type RangeKind = "week" | "month";
+export function isRangeKind(v: string): v is RangeKind {
+  return v === "week" || v === "month";
+}
+
+const DAY_MS = 86_400_000;
+const dayMs = (day: string) => Date.parse(`${day}T00:00:00.000Z`);
+const dayStr = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+
+/**
+ * The days of the week (Monday–Sunday) or calendar month that contain `anchor`,
+ * as yyyy-mm-dd strings in order.
+ */
+export function periodDays(kind: RangeKind, anchor: string): string[] {
+  if (kind === "week") {
+    const start = dayMs(anchor) - ((new Date(dayMs(anchor)).getUTCDay() + 6) % 7) * DAY_MS;
+    return Array.from({ length: 7 }, (_, i) => dayStr(start + i * DAY_MS));
+  }
+  const [y, m] = anchor.split("-").map(Number);
+  const count = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  const first = Date.UTC(y, m - 1, 1);
+  return Array.from({ length: count }, (_, i) => dayStr(first + i * DAY_MS));
+}
+
+export interface RangeDay {
+  /** Actions that day, and slots (10-minute) with at least one action. */
+  n: number;
+  slots: number;
+}
+
+export interface RangeUserRow {
+  sub: string;
+  name: string;
+  role: string | null;
+  /** One entry per day of the period, same order as `days`. */
+  perDay: RangeDay[];
+  total: number;
+  /** Total active slots across the period — ×10 for active minutes. */
+  activeBuckets: number;
+  /** Days with at least one action. */
+  activeDays: number;
+}
+
+export interface ActivityRangeDTO {
+  kind: RangeKind;
+  days: string[];
+  /** Index in `days` of today, or null when today is outside the period. Days
+   *  after it haven't happened. -1 when the whole period is still ahead. */
+  todayIndex: number | null;
+  users: RangeUserRow[];
+}
+
+export function buildRangeRows(
+  days: string[],
+  facts: { sub: string; name: string | null; role: string | null; day: string; n: number; slots: number }[],
+  staff: { sub: string; name: string; role: string | null }[],
+): RangeUserRow[] {
+  const index = new Map(days.map((d, i) => [d, i]));
+  const staffBySub = new Map(staff.map((s) => [s.sub, s]));
+  const rows = new Map<string, RangeUserRow>();
+  const ensure = (sub: string, name: string | null, role: string | null) => {
+    let row = rows.get(sub);
+    if (!row) {
+      const s = staffBySub.get(sub);
+      row = {
+        sub,
+        name: s?.name ?? name ?? "Unknown user",
+        role: s?.role ?? role,
+        perDay: days.map(() => ({ n: 0, slots: 0 })),
+        total: 0,
+        activeBuckets: 0,
+        activeDays: 0,
+      };
+      rows.set(sub, row);
+    }
+    return row;
+  };
+  for (const f of facts) {
+    const i = index.get(f.day);
+    if (i == null) continue;
+    const row = ensure(f.sub, f.name, f.role);
+    row.perDay[i].n += f.n;
+    row.perDay[i].slots += f.slots;
+  }
+  for (const s of staff) ensure(s.sub, s.name, s.role);
+  for (const row of rows.values()) {
+    for (const d of row.perDay) {
+      row.total += d.n;
+      row.activeBuckets += d.slots;
+      if (d.n > 0) row.activeDays++;
+    }
+  }
+  return [...rows.values()].sort(
+    (a, b) => b.activeBuckets - a.activeBuckets || b.total - a.total || a.name.localeCompare(b.name),
+  );
+}
+
+export async function getActivityRange(
+  kind: RangeKind,
+  anchor: string,
+  staff: { sub: string; name: string; role: string | null }[],
+  now = new Date(),
+): Promise<ActivityRangeDTO> {
+  const days = periodDays(kind, anchor);
+  const from = istDayStart(days[0]);
+  const to = new Date(istDayStart(days[days.length - 1]).getTime() + BUCKETS_PER_DAY * BUCKET_MS);
+
+  // IST is a whole number of 10-minute slots from UTC, so distinct slots can be
+  // counted after shifting the timestamp into IST.
+  const facts = await prisma.$queryRaw<
+    { sub: string; name: string | null; role: string | null; day: string; n: number; slots: number }[]
+  >`
+    SELECT "actorSub" AS sub, max("actorName") AS name, max("actorRole") AS role,
+           to_char("createdAt" + interval '5 hours 30 minutes', 'YYYY-MM-DD') AS day,
+           count(*)::int AS n,
+           count(DISTINCT floor(extract(epoch FROM ("createdAt" + interval '5 hours 30 minutes')) / ${BUCKET_MS / 1000}))::int AS slots
+    FROM "Activity"
+    WHERE "createdAt" >= ${from}::timestamp AND "createdAt" < ${to}::timestamp AND "actorRole" <> 'system'
+    GROUP BY 1, 4`;
+
+  const today = istToday(now);
+  const todayIndex = today < days[0] ? -1 : today > days[days.length - 1] ? null : days.indexOf(today);
+  return { kind, days, todayIndex, users: buildRangeRows(days, facts, staff) };
+}
+
 /**
  * Each person's most recent action in the activity log (automated actors
  * excluded) — the "Last active" column on the Users page. Served by the

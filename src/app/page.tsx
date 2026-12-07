@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 import { auth } from "@/lib/auth";
-import { can } from "@/lib/rbac";
+import { can, canAny } from "@/lib/rbac";
 
 /** Landing: route each role to its natural first screen (tech spec — Stories §1). */
 export default async function Home() {
@@ -9,6 +9,6 @@ export default async function Home() {
   const roles = session.roles ?? [];
   // Admin/Manager land on the analytics dashboard; everyone else on the board.
   if (can(roles, "dashboard.view")) redirect("/dashboard");
-  if (can(roles, "health.view")) redirect("/health");
+  if (canAny(roles, ["health.view", "clinical.view"])) redirect("/health");
   redirect("/leads");
 }

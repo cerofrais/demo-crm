@@ -5,8 +5,10 @@ import { parseTagMatch, tagListFilter } from "@/lib/tag-match";
 import { prisma } from "@/lib/prisma";
 import { getStaffNamesBatch } from "@/lib/enquiries";
 import { mergeLeadTags } from "@/lib/lead-tags";
+import { sourceWhere } from "@/lib/lead-source";
+import { canDeleteTask } from "@/lib/task-delete";
 import { logger } from "@/lib/logger";
-import type { Prisma, TaskStatus } from "@prisma/client";
+import type { Prisma, TaskStatus, LeadSource } from "@prisma/client";
 
 export const dynamic = "force-dynamic";
 
@@ -78,7 +80,7 @@ export async function GET(req: NextRequest) {
     const leadWhere: Prisma.EnquiryWhereInput = {};
     if (enquiryId) leadWhere.id = enquiryId;
     if (stage) leadWhere.stage = stage as Prisma.EnquiryWhereInput["stage"];
-    if (source) leadWhere.source = source as Prisma.EnquiryWhereInput["source"];
+    if (source) Object.assign(leadWhere, sourceWhere<LeadSource>(source));
     const tagFilter = tagListFilter(tags ?? [], tagMatch);
     if (tagFilter) leadWhere.tags = tagFilter;
     if (q && q.length >= 2) {
@@ -150,11 +152,18 @@ export async function GET(req: NextRequest) {
         enquiryId: t.enquiryId,
         guestName: t.enquiry.guest.fullName,
         guestPhone: t.enquiry.guest.phone,
+        // When the lead came in (not when the task was made), so a rep can
+        // tell a fresh enquiry from one that has been sitting for weeks.
+        leadCreatedAt: t.enquiry.createdAt.toISOString(),
         stage: t.enquiry.stage,
         // Merged, not the raw column — same as every other surface that shows
         // a lead's tags, so a card can't display a tag the filter wouldn't match.
         tags: mergeLeadTags(t.enquiry.tags, t.enquiry.guest, t.enquiry),
         mine: t.assignedToSub === ctx.sub,
+        // Same rule the DELETE route applies, so the trash icon can never
+        // appear on a task the route would refuse — or be missing from one it
+        // would allow. See lib/task-delete.ts.
+        canDelete: canDeleteTask(t, { sub: ctx.sub, roles: ctx.roles }),
         assignedToName: t.assignedToSub ? (names.get(t.assignedToSub) ?? null) : null,
         // Only surfaced when someone else asked for it — a task you created
         // for yourself doesn't need "added by you" on the card.

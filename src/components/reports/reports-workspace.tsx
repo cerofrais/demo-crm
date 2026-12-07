@@ -4,10 +4,12 @@ import { useCallback, useEffect, useState } from "react";
 import { Download, Printer } from "lucide-react";
 import { Select, Button, Input } from "@/components/ui";
 import { api } from "@/lib/client";
-import { STAGES } from "@/lib/kanban";
+import { leadSourceName } from "@/lib/lead-source";
+import { SourceOptions } from "@/components/leads/source-options";
 import { formatIST } from "@/lib/utils";
 import { PerformanceTable, type PerformanceRow } from "./performance-table";
-import { SourceStageMatrix, SOURCES, type MatrixRow } from "./source-stage-matrix";
+import { SourceStageMatrix } from "./source-stage-matrix";
+import { matrixTable, type MatrixRow } from "@/lib/source-matrix";
 import { ReportsTabs } from "./reports-tabs";
 
 const PERIOD_LABEL: Record<string, string> = {
@@ -88,33 +90,13 @@ export function ReportsWorkspace() {
       r.conversions,
     ]);
 
-    // Same source x stage grid the on-screen table renders, reconstructed
-    // from the flat {source, stage, count} rows the API returns.
-    const matrixCell = (src: string, stage: string) =>
-      matrixRows.find((r) => r.source === src && r.stage === stage)?.count ?? 0;
-    const matrixRowTotal = (src: string) =>
-      matrixRows.filter((r) => r.source === src).reduce((a, r) => a + r.count, 0);
-    const matrixColTotal = (stage: string) =>
-      matrixRows.filter((r) => r.stage === stage).reduce((a, r) => a + r.count, 0);
-    const matrixGrandTotal = matrixRows.reduce((a, r) => a + r.count, 0);
-    const matrixHeaders = ["Source", ...STAGES.map((s) => s.label), "Total"];
-    const matrixBody = [
-      ...SOURCES.map((src) => [
-        src.replace("_", " "),
-        ...STAGES.map((s) => matrixCell(src, s.id)),
-        matrixRowTotal(src),
-      ]),
-      ["Total", ...STAGES.map((s) => matrixColTotal(s.id)), matrixGrandTotal],
-    ];
-
     const csv = [
       "Front-office performance",
       escapeRow(perfHeaders),
       ...perfBody.map(escapeRow),
       "",
       "Source x stage matrix",
-      escapeRow(matrixHeaders),
-      ...matrixBody.map(escapeRow),
+      ...matrixTable(matrixRows).map(escapeRow),
     ].join("\n");
 
     const blob = new Blob([csv], { type: "text/csv" });
@@ -163,9 +145,7 @@ export function ReportsWorkspace() {
         )}
         <Select value={source} onChange={(e) => setSource(e.target.value)} className="w-40 lg:h-9">
           <option value="">All sources</option>
-          {SOURCES.map((s) => (
-            <option key={s} value={s}>{s.replace("_", " ")}</option>
-          ))}
+          <SourceOptions />
         </Select>
         <Input
           type="text"
@@ -202,7 +182,7 @@ export function ReportsWorkspace() {
 
       <div className="print-only hidden text-sm text-muted-foreground">
         Reports — {rangeLabel}
-        {source ? ` — source: ${source.replace("_", " ")}` : ""}
+        {source ? ` — source: ${leadSourceName(source)}` : ""}
         {campaignLabel ? ` — campaign: "${campaignLabel}"` : ""} — generated{" "}
         {formatIST(new Date(), { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" })}
       </div>

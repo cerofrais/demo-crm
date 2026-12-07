@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatMedicalFormNotes, parseMedicalScreeningForm } from "./medical-form-parser";
+import { formatMedicalFormNotes, isReplySubject, parseBirthDate, parseFormEmail, parseMedicalScreeningForm } from "./medical-form-parser";
 
 // The exact real sample provided when this feature was scoped (one label per
 // line, answer on the following line(s) — this form's mailer's own shape,
@@ -83,7 +83,7 @@ describe("parseMedicalScreeningForm — real sample", () => {
     expect(result).not.toBeNull();
   });
 
-  it("extracts contact fields, ignoring the redundant Age field", () => {
+  it("extracts contact fields, keeping the stated age beside the date of birth", () => {
     expect(result?.contact).toEqual({
       fullName: "Siddhant Golechhaa",
       phone: "+919963644500",
@@ -91,7 +91,9 @@ describe("parseMedicalScreeningForm — real sample", () => {
       city: "Hyderabad",
       gender: "male",
       dateOfBirth: "1995-11-28",
+      statedAge: 30,
       fatherSpouseName: "Mukesh Golechha",
+      consultationPreference: null,
       heardAboutUs: "Personal reference",
     });
   });
@@ -445,7 +447,185 @@ describe("formatMedicalFormNotes", () => {
       formatMedicalFormNotes({
         fullName: "X", phone: "+911234567890", email: null, city: null,
         gender: null, dateOfBirth: null, fatherSpouseName: null, heardAboutUs: null,
+      consultationPreference: null,
       }),
     ).toBeUndefined();
+  });
+});
+
+describe("parseFormEmail", () => {
+  const SUBJECT = "New Lead: Pre-Booking Guest Medical Screening Form";
+
+  it("reads a screening form by its subject", () => {
+    expect(parseFormEmail(SUBJECT, SAMPLE)?.contact.fullName).toBe("Siddhant Golechhaa");
+  });
+
+  it("reads the same form when it was forwarded and every line is quoted", () => {
+    const forwarded = "Forwarded message\n" + SAMPLE.split("\n").map((l) => `> ${l}`).join("\n");
+    const got = parseFormEmail(`Fwd: ${SUBJECT}`, forwarded);
+    expect(got?.contact.fullName).toBe("Siddhant Golechhaa");
+    expect(got?.contact.phone).toBe("+919963644500");
+  });
+
+  // The shape of the form until January 2026: a single "Name", "DOB" and unit-less
+  // Height / Weight, all flowed into one paragraph. Invented guest.
+  const LEGACY =
+    "Name Test Guest Age 37 DOB 1988-03-04 Father/Spouse name Ravi Guest Gender Male Height 180 Weight 87 " +
+    "Blood group B+ve Occupation Business Marital status Married Mobile Number +919000011111 " +
+    "Email test.guest@example.com [test.guest@example.com] City Hyderabad " +
+    "1) Have you undergone any surgery in recent years? No 2) Are you suffering from any infectious disease or skin disease? No " +
+    "12) Purpose of your visit to trē wellness? Detox From 2025-04-20 To 2025-04-27";
+
+  it("reads the pre-2026 layout (one Name, DOB, Height/Weight without units)", () => {
+    const got = parseFormEmail(SUBJECT, LEGACY);
+    expect(got?.contact.fullName).toBe("Test Guest");
+    expect(got?.contact.phone).toBe("+919000011111");
+    expect(got?.contact.gender).toBe("male");
+    expect(got?.contact.dateOfBirth).toBe("1988-03-04");
+    expect(got?.contact.email).toBe("test.guest@example.com");
+  });
+
+  it("does not rewrite the labels of a current form", () => {
+    expect(parseFormEmail(SUBJECT, SAMPLE)?.contact.fullName).toBe("Siddhant Golechhaa");
+  });
+
+  it("is not a form without the subject (or the consultation phrase)", () => {
+    expect(parseFormEmail("Hello", SAMPLE)).toBeNull();
+  });
+
+  it("tells a reply from a fresh notification", () => {
+    expect(isReplySubject(`Re: ${SUBJECT}`)).toBe(true);
+    expect(isReplySubject(`  RE : ${SUBJECT}`)).toBe(true);
+    expect(isReplySubject(`Fwd: ${SUBJECT}`)).toBe(false);
+    expect(isReplySubject(SUBJECT)).toBe(false);
+  });
+});
+
+describe("a consultation form forwarded from Gmail", () => {
+  const forwarded = (phone: string) => `Phone: 91 90000 00000
+
+---------- Forwarded message ---------
+Subject: Complimentary Doctor Consultation Request form - New Enquiry
+
+1. Your Information
+
+*First Name* : Asha
+*Last Name* : Test
+*Mobile Number* : ${phone}
+*Email* : asha@example.com
+*City* : Hyderabad
+`;
+
+  // Gmail appends the link target after the number; that used to lose the form.
+  it("reads the number when Gmail has turned it into a link", () => {
+    for (const phone of ["+919800000001 <+91%2098000%2000001>", "+919800000001 <+919800000001>", "9800000001"]) {
+      const parsed = parseFormEmail("Fwd: Complimentary Doctor Consultation Request form - New Enquiry", forwarded(phone));
+      expect(parsed?.contact.phone, phone).toBe("+919800000001");
+    }
+  });
+});
+
+// The layout a Gmail forward keeps when the form's labels stay bold. Invented guest.
+describe("a consultation form forwarded with bold labels", () => {
+  const body = (phone: string) => `---------- Forwarded message ---------
+Subject: Complimentary Doctor Consultation Request form - New Enquiry
+
+Following is the Complimentary Doctor Consultation Request form submitted
+on trewellness.in.
+
+1. Your Information
+
+*Name* : Asha Test
+*Date of Birth* : 1988-03-04
+*Gender* : Female
+*Mobile Number* : ${phone}
+*Email* : asha@example.com
+*City* : Hyderabad
+*Purpose of your visit to Trē Wellness?* : Weight Management
+*Preferred Check-in Dates* : 2027-01-05 *to* 2027-01-12
+*When would you like to schedule your doctor's consultation?* : Date -
+2027-01-02
+
+2. About Your Health
+
+*Do you have any health issues?* : No ,
+`;
+  const SUBJECT = "Fwd: Complimentary Doctor Consultation Request form - New Enquiry";
+
+  it("reads the name, number and dates", () => {
+    const got = parseFormEmail(SUBJECT, body("+919800000001 <+91%2098000%2000001>"));
+    expect(got?.contact.fullName).toBe("Asha Test");
+    expect(got?.contact.phone).toBe("+919800000001");
+    expect(got?.contact.dateOfBirth).toBe("1988-03-04");
+    expect(got?.contact.city).toBe("Hyderabad");
+    expect(got?.health.purposeOfVisit).toBe("Weight Management");
+    expect(got?.health.preferredCheckIn).toBe("2027-01-05");
+    expect(got?.health.preferredCheckOut).toBe("2027-01-12");
+    expect(got?.health.hasHealthIssues).toBe(false);
+  });
+
+  it("keeps the surname when the bold form has both name fields", () => {
+    const two = body("+919800000001").replace("*Name* : Asha Test", "*First Name* : Asha\n*Last Name* : Test");
+    const got = parseFormEmail(SUBJECT, two);
+    expect(got?.contact.fullName).toBe("Asha Test");
+    expect(got?.health.preferredCheckIn).toBe("2027-01-05");
+  });
+
+  // A US number is linked without its country code.
+  it("ignores a link written in national format", () => {
+    const got = parseFormEmail(SUBJECT, body("+15085550100 <(508)%20555-0100>"));
+    expect(got?.contact.phone).toBe("+15085550100");
+  });
+});
+
+describe("parseBirthDate", () => {
+  const today = new Date("2026-12-04T00:00:00Z");
+  it.each([
+    ["28th November 1995", "1995-11-28"],
+    ["27th July 1992", "1992-07-27"],
+    ["9 Th may, 1980", "1980-05-09"],
+    ["July 27, 1992", "1992-07-27"],
+    ["29-oct-1987", "1987-10-29"],
+    ["12 may 75", "1975-05-12"],
+    ["25.03.83", "1983-03-25"],
+    ["10-01-81", "1981-01-10"],
+    ["4/9/05", "2005-09-04"],
+    ["25.03.1983", "1983-03-25"],
+    ["25 03 1983", "1983-03-25"],
+    ["25.03 1983", "1983-03-25"],
+    ["28/10/ 1997", "1997-10-28"],
+    ["05/23/1980", "1980-05-23"],
+    ["03/04/1980", "1980-04-03"],
+    ["13101990", "1990-10-13"],
+    ["13/101990", "1990-10-13"],
+    ["1988-3-04", "1988-03-04"],
+    ["> 25/03/83 >", "1983-03-25"],
+  ])("reads %s", (raw, iso) => {
+    expect(parseBirthDate(raw, today)).toBe(iso);
+  });
+
+  it.each(["", "03/1993", "1993", "9th may", "31/02/1980", "23/23/1980", "2026-05-10", "10/12/2026", "01/01/1850", "thirty"])(
+    "declines %j",
+    (raw) => {
+      expect(parseBirthDate(raw, today)).toBeNull();
+    },
+  );
+});
+
+describe("the age and birth date on a screening form", () => {
+  const parse = (age: string, born: string) =>
+    parseMedicalScreeningForm(`First Name Asha Last Name Rao Age ${age} Date of Birth ${born} Gender F Mobile Number +919800000001`)?.contact;
+
+  it("reads a date that wraps onto a second line", () => {
+    expect(parse("34", "27th July\n1992")?.dateOfBirth).toBe("1992-07-27");
+  });
+
+  it("keeps the stated age when the date is only a month and year", () => {
+    expect(parse("33", "03/1993")).toMatchObject({ dateOfBirth: null, statedAge: 33 });
+  });
+
+  it("takes no age from a blank box or an impossible number", () => {
+    expect(parse("", "03/1993")?.statedAge).toBeNull();
+    expect(parse("420", "03/1993")?.statedAge).toBeNull();
   });
 });

@@ -29,23 +29,13 @@ import type { EnquiryDTO } from "@/lib/types";
 import type { EnquiryStage } from "@prisma/client";
 import type { StageDef } from "@/lib/kanban";
 import { AttentionBell } from "@/components/app/attention-bell";
+import { SourceOptions } from "./source-options";
+import { leadSourceLabel } from "@/lib/lead-source";
 
 // Client-exposed at build time by Next.js (NEXT_PUBLIC_ prefix required — do
 // NOT read this through src/lib/env.ts, which is server-only and would pull
 // server-only deps into the client bundle). 0 or unset/invalid -> disabled.
 const AUTOREFRESH_INTERVAL_SEC = Number(process.env.NEXT_PUBLIC_LEADS_AUTOREFRESH_INTERVAL_SEC ?? 30);
-
-const SOURCES = [
-  ["", "All sources"],
-  ["website_form", "Website"],
-  ["whatsapp", "WhatsApp"],
-  ["instagram", "Instagram"],
-  ["facebook", "Facebook"],
-  ["referral", "Referral"],
-  ["walk_in", "Walk-in"],
-  ["phone", "Phone"],
-  ["google_sheets", "Google Sheets"],
-] as const;
 
 export function LeadsWorkspace({
   initial,
@@ -54,9 +44,13 @@ export function LeadsWorkspace({
   canDelete = false,
   canCreate = true,
   canDoctorDecide = false,
+  canMarkConsultDone = false,
+  canLinkLeads = false,
+  canBookRoom = false,
   isAdmin = false,
   canFilterByPerson = canManage,
   visibleStages,
+  lockedStages,
   currentSub,
 }: {
   initial: EnquiryDTO[];
@@ -71,6 +65,11 @@ export function LeadsWorkspace({
   canCreate?: boolean;
   /** Shows the Accept/Reject/Needs-phone-consult banner — Doctor only. */
   canDoctorDecide?: boolean;
+  canMarkConsultDone?: boolean;
+  /** Join leads that turn out to be the same person — Admin/Manager/Doctor. */
+  canLinkLeads?: boolean;
+  /** "Book room" on a lead's details — rooms.manage, with Rooms on. */
+  canBookRoom?: boolean;
   /** The Staff column/stage is Admin-only, including for Manager — gates the
    *  drawer's Stage dropdown from offering it as a target. */
   isAdmin?: boolean;
@@ -80,6 +79,9 @@ export function LeadsWorkspace({
   /** Kanban columns to render — full pipeline by default, or a role-scoped
    *  subset (e.g. Doctor sees only Doctor Consultation). */
   visibleStages?: StageDef[];
+  /** Columns this role may not see into. Rendered, but with their leads
+   *  withheld — see lib/stage-visibility.ts. */
+  lockedStages?: EnquiryStage[];
   currentSub: string;
 }) {
   const [enquiries, setEnquiries] = useState<EnquiryDTO[]>(initial);
@@ -225,11 +227,14 @@ export function LeadsWorkspace({
     return () => clearInterval(id);
   }, [autoRefresh, selected, refetch]);
 
+  const [moveError, setMoveError] = useState<string | null>(null);
+
   const onMove = useCallback(
     async (id: string, stage: EnquiryStage) => {
       // A read-only Viewer has no drag handle rendered (see canDrag below),
       // but guard the handler too in case anything else ever calls it.
       if (!canWorkLeads) return;
+      setMoveError(null);
       // Optimistic update; reconcile with the server's response (handles
       // drag-to-assign so the owner shows immediately).
       setEnquiries((prev) =>
@@ -241,7 +246,9 @@ export function LeadsWorkspace({
           { stage },
         );
         setEnquiries((prev) => prev.map((e) => (e.id === id ? updated : e)));
-      } catch {
+      } catch (e) {
+        // Say why: a card that silently jumps back looks like a glitch.
+        setMoveError(e instanceof Error && e.message ? e.message : "Couldn't move that lead.");
         refetch(); // revert on failure
       }
     },
@@ -249,6 +256,7 @@ export function LeadsWorkspace({
   );
 
   const replace = useCallback((e: EnquiryDTO) => {
+    setMoveError(null); // the lead has moved on from whatever was refused
     setEnquiries((prev) => prev.map((x) => (x.id === e.id ? e : x)));
     setSelected((s) => (s?.id === e.id ? e : s));
   }, []);
@@ -292,7 +300,7 @@ export function LeadsWorkspace({
       e.guest.fullName,
       e.guest.email ?? "",
       e.guest.city ?? "",
-      e.source,
+      leadSourceLabel(e),
       e.stage,
       e.assignedToName ?? "",
     ]);
@@ -379,11 +387,8 @@ export function LeadsWorkspace({
             when there isn't room for all of them side by side. */}
         <div className="mt-2 hidden flex-wrap items-center gap-2 md:flex">
           <Select value={source} onChange={(e) => setSource(e.target.value)} className="w-36">
-            {SOURCES.map(([v, l]) => (
-              <option key={v} value={v}>
-                {l}
-              </option>
-            ))}
+            <option value="">All sources</option>
+            <SourceOptions />
           </Select>
           {/* Picking any value here implies the RNR stage — see EnquiryFilters
               .rnrDone — so the board narrows to that column. */}
@@ -503,9 +508,8 @@ export function LeadsWorkspace({
           <label className="block space-y-1">
             <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Source</span>
             <Select value={source} onChange={(e) => setSource(e.target.value)}>
-              {SOURCES.map(([v, l]) => (
-                <option key={v} value={v}>{l}</option>
-              ))}
+              <option value="">All sources</option>
+              <SourceOptions />
             </Select>
           </label>
           <label className="block space-y-1">
@@ -600,6 +604,15 @@ export function LeadsWorkspace({
         </div>
       )}
 
+      {moveError && (
+        <div role="alert" className="flex flex-wrap items-center gap-2 border-b border-border bg-destructive/10 px-4 py-2 text-sm text-destructive md:px-6">
+          <span>{moveError}</span>
+          <button onClick={() => setMoveError(null)} className="font-medium underline underline-offset-2">
+            Dismiss
+          </button>
+        </div>
+      )}
+
       {/* Tag filter bar */}
       <TagFilterBar
         availableTags={availableTags}
@@ -614,9 +627,9 @@ export function LeadsWorkspace({
       <div className="min-h-0 flex-1">
         {view === "pipeline" ? (
           mounted && isPhone ? (
-            <KanbanMobile enquiries={visible} onMove={onMove} onSelect={setSelected} stages={visibleStages} canDrag={canWorkLeads} />
+            <KanbanMobile enquiries={visible} onMove={onMove} onSelect={setSelected} stages={visibleStages} lockedStages={lockedStages} canDrag={canWorkLeads} />
           ) : (
-            <KanbanBoard enquiries={visible} onMove={onMove} onSelect={setSelected} stages={visibleStages} canDrag={canWorkLeads} />
+            <KanbanBoard enquiries={visible} onMove={onMove} onSelect={setSelected} stages={visibleStages} lockedStages={lockedStages} canDrag={canWorkLeads} />
           )
         ) : (
           <LeadsTable enquiries={visible} onSelect={setSelected} />
@@ -629,6 +642,9 @@ export function LeadsWorkspace({
         canWorkLeads={canWorkLeads}
         canDelete={canDelete}
         canDoctorDecide={canDoctorDecide}
+        canMarkConsultDone={canMarkConsultDone}
+        canLinkLeads={canLinkLeads}
+        canBookRoom={canBookRoom}
         isAdmin={isAdmin}
         initialTab={openTab as never}
         onClose={() => { setSelected(null); setOpenTab(undefined); }}

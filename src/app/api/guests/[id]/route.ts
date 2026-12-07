@@ -144,9 +144,10 @@ export async function PATCH(
 //   notes/tasks cascading), every WhatsApp/email conversation, every call,
 //   every document (+ storage objects), the activity audit log, AI
 //   decisions, and memberships — then removes the Guest row itself.
-//   Irreversible. Unlike a lead ticket's own hard delete (which only
-//   removes that one enquiry and leaves the guest's history intact for
-//   their other enquiries), this removes the guest and ALL of it.
+//   Irreversible. A lead ticket's own hard delete also wipes the guest's
+//   messages, calls, documents and activity across all their enquiries, but
+//   keeps the Guest row, their other tickets and their medical record. This
+//   removes the guest and ALL of it.
 export async function DELETE(
   req: NextRequest,
   { params }: { params: { id: string } },

@@ -1,13 +1,14 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2, Send, ChevronUp, Mail, AlertTriangle, Paperclip, X, Maximize2 } from "lucide-react";
+import { Loader2, Send, ChevronUp, Mail, AlertTriangle, Paperclip, X, Maximize2, UserPlus } from "lucide-react";
 import { Button, Input, Select, Badge, Dialog, RichTextEditor } from "@/components/ui";
 import { api } from "@/lib/client";
 import { MessageBody } from "@/components/messaging/message-body";
 import { cn, formatIST } from "@/lib/utils";
 import type { MessageDTO } from "@/lib/types";
 import { TemplatePicker } from "@/components/messaging/template-picker";
+import { LinkPicker } from "@/components/messaging/link-picker";
 import { AttachmentPicker, type AttachmentSelection } from "@/components/messaging/attachment-picker";
 import { personalizeTemplate, templateBodyToHtml } from "@/lib/message-templates";
 
@@ -18,6 +19,8 @@ interface ConversationResponse {
   guestEmail: string | null;
   fromAddress: string | null;
   canSend: boolean;
+  /** May open a lead from a received email that has none. */
+  canOpenLeads?: boolean;
   mailboxOptions: { id: string; label: string }[];
 }
 
@@ -43,8 +46,12 @@ export function ConversationPanel({
   const [subject, setSubject] = useState("");
   const [bodyHtml, setBodyHtml] = useState("");
   const [editorOpen, setEditorOpen] = useState(false);
-  const [attachment, setAttachment] = useState<AttachmentSelection | null>(null);
+  // A list: an email can reasonably carry a brochure and a rate card at
+  // once, and reps were sending two emails to manage it.
+  const [attachments, setAttachments] = useState<AttachmentSelection[]>([]);
   const [attachNote, setAttachNote] = useState<string | null>(null);
+  // The message whose "Create lead" request is in flight.
+  const [openingLeadFor, setOpeningLeadFor] = useState<string | null>(null);
   const [uploadCategory, setUploadCategory] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -93,6 +100,25 @@ export function ConversationPanel({
   useEffect(() => {
     load();
   }, [load]);
+
+  /**
+   * Open a lead from a received email that has none. Idempotent on the server,
+   * so a second click returns the same lead. A form for someone who shares the
+   * phone of another guest is filed on THEIR card, which may move the email out
+   * of this thread — so the thread is reloaded rather than patched.
+   */
+  async function createLead(messageId: string) {
+    setOpeningLeadFor(messageId);
+    setError(null);
+    try {
+      await api.post(`/api/messages/${messageId}/create-lead`, {});
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not open a lead from this email");
+    } finally {
+      setOpeningLeadFor(null);
+    }
+  }
 
   async function loadOlder() {
     if (!nextCursor) return;
@@ -159,12 +185,14 @@ export function ConversationPanel({
     setSending(true);
     setError(null);
     try {
-      let attachmentDocumentId: string | undefined;
       // An existing pick is already a Document — nothing to upload.
-      if (attachment?.kind === "existing") {
-        attachmentDocumentId = attachment.doc.id;
-      } else if (attachment?.kind === "new" && uploadCategory) {
-        attachmentDocumentId = await uploadDocument(attachment.file, uploadCategory);
+      // Sequential, not Promise.all: these are whole files going to object
+      // storage, and firing ten at once is how a rep on hotel wifi gets a
+      // half-uploaded email.
+      const attachmentDocumentIds: string[] = [];
+      for (const a of attachments) {
+        if (a.kind === "existing") attachmentDocumentIds.push(a.doc.id);
+        else if (uploadCategory) attachmentDocumentIds.push(await uploadDocument(a.file, uploadCategory));
       }
 
       const last = items[items.length - 1];
@@ -175,12 +203,12 @@ export function ConversationPanel({
         body: plainBody,
         html: bodyHtml,
         inReplyToMessageId: last?.id,
-        attachmentDocumentId,
+        attachmentDocumentIds,
       });
       setItems((prev) => [...prev, msg]);
       setBodyHtml("");
       setSubject("");
-      setAttachment(null);
+      setAttachments([]);
       setAttachNote(null);
       if (msg.status === "failed") setError("The email failed to send. Check mailbox settings.");
       setTimeout(() => bottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }), 50);
@@ -285,6 +313,24 @@ export function ConversationPanel({
                     </div>
                     {m.subject && <div className="text-xs font-semibold text-foreground">{m.subject}</div>}
                     <MessageBody body={m.body} />
+                    {!outbound && !m.enquiryId && meta?.canOpenLeads && (
+                      <div className="mt-2">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => createLead(m.id)}
+                          disabled={openingLeadFor !== null}
+                          title="No lead is attached to this email. Open one for this guest."
+                        >
+                          {openingLeadFor === m.id ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <UserPlus className="h-3.5 w-3.5" />
+                          )}
+                          Create lead from this email
+                        </Button>
+                      </div>
+                    )}
                     {attachmentNames.length > 0 && (
                       <div className="mt-1 flex items-start gap-1 text-[11px] text-muted-foreground">
                         <Paperclip className="mt-0.5 h-3 w-3 shrink-0" />
@@ -293,10 +339,14 @@ export function ConversationPanel({
                             <span key={`${name}-${i}`}>
                               {i > 0 && ", "}
                               {/* Only a file the CRM holds can be opened from here;
-                                  a received attachment is named, not stored. */}
-                              {m.attachment && name === m.attachment.filename ? (
+                                  a received attachment is named, not stored.
+                                  Matched across ALL of them, not just the
+                                  first — an email can carry several, and
+                                  linking one while its siblings sat there as
+                                  plain text looked like a broken link. */}
+                              {m.attachments?.find((a) => a.filename === name) ? (
                                 <a
-                                  href={`/api/files/${m.attachment.id}`}
+                                  href={`/api/files/${m.attachments.find((a) => a.filename === name)!.id}`}
                                   target="_blank"
                                   rel="noreferrer"
                                   className="underline hover:text-foreground"
@@ -335,19 +385,30 @@ export function ConversationPanel({
             placeholder="Subject (optional — defaults to Re: …)"
             className="h-8 shrink-0 text-sm"
           />
-          {attachment && (
-            <div className="flex shrink-0 items-center gap-2 rounded-md border border-border bg-secondary/50 px-2.5 py-1.5 text-xs">
-              <Paperclip className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-              <span className="truncate">
-                {attachment.kind === "new" ? attachment.file.name : attachment.doc.filename}
-              </span>
-              <button
-                onClick={() => { setAttachment(null); setAttachNote(null); }}
-                className="ml-auto shrink-0 text-muted-foreground hover:text-foreground"
-                title="Remove attachment"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+          {attachments.length > 0 && (
+            <div className="shrink-0 space-y-1">
+              {attachments.map((a, i) => {
+                const name = a.kind === "new" ? a.file.name : a.doc.filename;
+                return (
+                  <div
+                    key={`${name}-${i}`}
+                    className="flex items-center gap-2 rounded-md border border-border bg-secondary/50 px-2.5 py-1.5 text-xs"
+                  >
+                    <Paperclip className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    <span className="truncate">{name}</span>
+                    <button
+                      onClick={() => {
+                        setAttachments((list) => list.filter((_, j) => j !== i));
+                        setAttachNote(null);
+                      }}
+                      className="ml-auto shrink-0 text-muted-foreground hover:text-foreground"
+                      title={`Remove ${name}`}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
           {attachNote && (
@@ -358,14 +419,28 @@ export function ConversationPanel({
               <AttachmentPicker
                 guestId={guestId}
                 openUpward
-                disabled={sending || Boolean(attachment)}
+                // The picker holds one file at a time; each pick is
+                // appended. Capped at the ten the send route accepts, so the
+                // button stops offering what the server would refuse.
+                disabled={sending || attachments.length >= 10}
                 title="Attach from Resources, or upload a new file"
                 onSelect={(sel, note) => {
-                  setAttachment(sel);
+                  setAttachments((list) => [...list, sel]);
                   setAttachNote(note ?? null);
                 }}
               />
             )}
+            {/* Appended as an anchor, never replacing the draft: a link is
+                something you add to an email, unlike a template which IS the
+                email. The paragraph wrapper keeps the editor from gluing it
+                onto the end of the last sentence. */}
+            <LinkPicker
+              format="html"
+              openUpward
+              align="left"
+              disabled={sending}
+              onSelect={(snippet) => setBodyHtml((prev) => `${prev}<p>${snippet}</p>`)}
+            />
             <TemplatePicker
               channel="email"
               openUpward
@@ -432,7 +507,11 @@ export function ConversationPanel({
             className="min-h-0 flex-1"
             onUploadImage={uploadCategory ? uploadInlineImage : undefined}
           />
-          <div className="flex shrink-0 justify-end gap-2">
+          {/* Opposite ends, not side by side. At phone width these sat a
+              thumb's width apart, and the mis-tap sends an email rather than
+              closing the editor — the one pair in this dialog where the two
+              outcomes are not equally recoverable. */}
+          <div className="flex shrink-0 items-center justify-between gap-2">
             <Button variant="outline" onClick={() => setEditorOpen(false)}>
               Done
             </Button>

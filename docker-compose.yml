@@ -386,6 +386,39 @@ services:
     networks: [tre]
 
   # ---------------------------------------------------------------------------
+  # attendance-sync-cron — syncs TeamOffice attendance into the CRM on the
+  # schedule in config/teamoffice.json ("syncEveryMinutes", hourly by default).
+  # The CRM stores what it reads, so the Attendance pages can still show data
+  # — marked as coming from our own database — when TeamOffice is unreachable.
+  #
+  # The interval is read from the JSON when the container starts, so changing
+  # it is a commit and a redeploy. Switching the whole feature off is
+  # config/features.json ("attendance"); the CRM then answers each tick with
+  # "not running", so this container needs no change either way.
+  #
+  # Needs ATTENDANCE_CRON_SECRET in .env (the nextjs service reads the same
+  # value from env_file); without it the container refuses to start.
+  # Run a tick by hand: docker exec tre-attendance-sync-cron sh /opt/attendance/tick.sh
+  # ---------------------------------------------------------------------------
+  attendance-sync-cron:
+    image: alpine:3.20
+    container_name: tre-attendance-sync-cron
+    restart: unless-stopped
+    environment:
+      ATTENDANCE_CRON_SECRET: "${ATTENDANCE_CRON_SECRET:-}"
+      ATTENDANCE_URL: "http://nextjs:3000/api/internal/attendance/tick"
+      ATTENDANCE_CONFIG: "/opt/config/teamoffice.json"
+    volumes:
+      - ./infra/cron/attendance:/opt/attendance:ro
+      - ./config:/opt/config:ro
+    entrypoint: ["/bin/sh", "/opt/attendance/entrypoint.sh"]
+    depends_on:
+      nextjs:
+        condition: service_started
+    profiles: ["app"]
+    networks: [tre]
+
+  # ---------------------------------------------------------------------------
   # cloudflared — Cloudflare Tunnel to webhooks.splarawellness.com.
   #
   # The durable answer to a problem the ngrok tunnels kept causing: a free

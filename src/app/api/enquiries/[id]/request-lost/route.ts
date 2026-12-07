@@ -4,6 +4,7 @@ import { canMutateLeads, canWorkLeadStage } from "@/lib/rbac";
 import { prisma } from "@/lib/prisma";
 import { createDeletionApprovalTask, withRnrProgress, withLostRequestPending, withOpenTasks } from "@/lib/tasks";
 import { toEnquiryDTO, withCurrentAssigneeName } from "@/lib/enquiries";
+import { canWorkStageNow } from "@/lib/stage-visibility";
 
 export const dynamic = "force-dynamic";
 
@@ -25,7 +26,11 @@ export async function POST(
     const current = await prisma.enquiry.findUnique({ where: { id: params.id }, include: { guest: true } });
     if (!current || current.deletedAt) throw new ApiError("NOT_FOUND", "Enquiry not found", 404);
 
-    const allowed = canMutateLeads(ctx.roles) && canWorkLeadStage(ctx.roles, current.stage);
+    const allowed = await canWorkStageNow(
+      ctx.roles,
+      current.stage,
+      canMutateLeads(ctx.roles) && canWorkLeadStage(ctx.roles, current.stage),
+    );
     if (!allowed) throw new ApiError("FORBIDDEN", "Cannot request this lead be marked Lost/Dead", 403);
 
     if (current.stage === "lost") {

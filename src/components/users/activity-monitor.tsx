@@ -5,7 +5,7 @@ import { ChevronDown, ChevronLeft, ChevronRight, Loader2 } from "lucide-react";
 import { Button, Card, Input, Select } from "@/components/ui";
 import { api } from "@/lib/client";
 import { cn } from "@/lib/utils";
-import type { ActivityMonitorDTO, UserActivityRow } from "@/lib/user-activity";
+import type { ActivityMonitorDTO, ActivityRangeDTO, RangeUserRow, UserActivityRow } from "@/lib/user-activity";
 
 // One mark hue for both charts — validated (dataviz validate_palette.js) for
 // lightness, chroma and ≥3:1 contrast on the light and dark card surfaces.
@@ -25,6 +25,47 @@ function istToday(): string {
 function shiftDay(day: string, n: number): string {
   return new Date(Date.parse(`${day}T00:00:00.000Z`) + n * 86_400_000).toISOString().slice(0, 10);
 }
+type ViewKey = "day" | "week" | "month";
+const VIEWS: { key: ViewKey; label: string }[] = [
+  { key: "day", label: "Day" },
+  { key: "week", label: "Week" },
+  { key: "month", label: "Month" },
+];
+
+function monthLength(y: number, m: number): number {
+  return new Date(Date.UTC(y, m, 0)).getUTCDate();
+}
+/** Last day of the week (Sunday) or month that contains `day`. */
+function periodEnd(view: ViewKey, day: string): string {
+  if (view === "day") return day;
+  if (view === "week") return shiftDay(day, (7 - new Date(`${day}T00:00:00.000Z`).getUTCDay()) % 7);
+  const [y, m] = day.split("-").map(Number);
+  return `${y}-${String(m).padStart(2, "0")}-${String(monthLength(y, m)).padStart(2, "0")}`;
+}
+/** Steps a whole day, week or month, never past today. */
+function stepAnchor(view: ViewKey, day: string, dir: 1 | -1): string {
+  let next: string;
+  if (view === "month") {
+    const [y, m, d] = day.split("-").map(Number);
+    const t = new Date(Date.UTC(y, m - 1 + dir, 1));
+    const ty = t.getUTCFullYear();
+    const tm = t.getUTCMonth() + 1;
+    next = `${ty}-${String(tm).padStart(2, "0")}-${String(Math.min(d, monthLength(ty, tm))).padStart(2, "0")}`;
+  } else {
+    next = shiftDay(day, dir * (view === "week" ? 7 : 1));
+  }
+  const today = istToday();
+  return next > today ? today : next;
+}
+const dayLabel = (day: string, opts: Intl.DateTimeFormatOptions) =>
+  new Intl.DateTimeFormat("en-IN", { timeZone: "UTC", ...opts }).format(new Date(`${day}T00:00:00.000Z`));
+function periodLabel(days: string[]): string {
+  const first = days[0];
+  const last = days[days.length - 1];
+  if (days.length > 7) return dayLabel(first, { month: "long", year: "numeric" });
+  return `${dayLabel(first, { day: "numeric", month: "short" })} – ${dayLabel(last, { day: "numeric", month: "short", year: "numeric" })}`;
+}
+
 function slotTime(slot: number): string {
   const mins = slot * 10;
   const h = Math.floor(mins / 60) % 24;
@@ -107,15 +148,18 @@ export function ActivityMonitor() {
   const [picked, setPicked] = useState<string[]>([]);
   const [hours, setHours] = useState<HoursKey>("work");
   const [hideIdle, setHideIdle] = useState(false);
+  const [view, setView] = useState<ViewKey>("day");
   const [data, setData] = useState<ActivityMonitorDTO | null>(null);
+  const [rangeData, setRangeData] = useState<ActivityRangeDTO | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(async (d: string) => {
+  const load = useCallback(async (d: string, v: ViewKey) => {
     setLoading(true);
     setError(null);
     try {
-      setData(await api.get<ActivityMonitorDTO>(`/api/users/activity-monitor?day=${d}`));
+      if (v === "day") setData(await api.get<ActivityMonitorDTO>(`/api/users/activity-monitor?day=${d}`));
+      else setRangeData(await api.get<ActivityRangeDTO>(`/api/users/activity-monitor?day=${d}&range=${v}`));
     } catch (e) {
       setError(e instanceof Error ? e.message : "Couldn't load activity");
     } finally {
@@ -124,15 +168,15 @@ export function ActivityMonitor() {
   }, []);
 
   useEffect(() => {
-    load(day);
-  }, [day, load]);
+    load(day, view);
+  }, [day, view, load]);
 
-  // Today refreshes itself every minute so "active now" stays true.
+  // A period that includes today refreshes itself every minute so it stays true.
   useEffect(() => {
-    if (day !== istToday()) return;
-    const t = setInterval(() => load(day), 60_000);
+    if (periodEnd(view, day) < istToday()) return;
+    const t = setInterval(() => load(day, view), 60_000);
     return () => clearInterval(t);
-  }, [day, load]);
+  }, [day, view, load]);
 
   const toggle = useCallback(
     (sub: string) => setPicked((p) => (p.includes(sub) ? p.filter((x) => x !== sub) : [...p, sub])),
@@ -161,6 +205,8 @@ export function ActivityMonitor() {
 
   const isToday = day === istToday();
   const nb = data?.nowBucket;
+  const rangeFresh = rangeData && rangeData.kind === view ? rangeData : null;
+  const pickerUsers: { sub: string; name: string; activeBuckets: number }[] = view === "day" ? everyone : (rangeFresh?.users ?? []);
   const activeNow = isToday && nb != null && nb >= 0
     ? scope.filter((u) => u.counts[nb] > 0 || (nb > 0 && u.counts[nb - 1] > 0))
     : [];
@@ -172,8 +218,22 @@ export function ActivityMonitor() {
     <div className="space-y-4 p-4 md:p-6">
       {/* Filters — one row, scoping everything below. */}
       <div className="flex flex-wrap items-center gap-2">
+        <div className="flex items-center gap-1" role="group" aria-label="Period">
+          {VIEWS.map((v) => (
+            <Button
+              key={v.key}
+              size="sm"
+              variant={view === v.key ? "primary" : "outline"}
+              className="h-9"
+              aria-pressed={view === v.key}
+              onClick={() => setView(v.key)}
+            >
+              {v.label}
+            </Button>
+          ))}
+        </div>
         <div className="flex items-center gap-1">
-          <Button size="icon" variant="outline" className="h-9 w-9" onClick={() => setDay((d) => shiftDay(d, -1))} aria-label="Previous day">
+          <Button size="icon" variant="outline" className="h-9 w-9" onClick={() => setDay((d) => stepAnchor(view, d, -1))} aria-label={`Previous ${view}`}>
             <ChevronLeft className="h-4 w-4" />
           </Button>
           <Input type="date" value={day} max={istToday()} onChange={(e) => e.target.value && setDay(e.target.value)} className="h-9 w-40" aria-label="Day" />
@@ -181,22 +241,24 @@ export function ActivityMonitor() {
             size="icon"
             variant="outline"
             className="h-9 w-9"
-            onClick={() => setDay((d) => shiftDay(d, 1))}
-            disabled={day >= istToday()}
-            aria-label="Next day"
+            onClick={() => setDay((d) => stepAnchor(view, d, 1))}
+            disabled={periodEnd(view, day) >= istToday()}
+            aria-label={`Next ${view}`}
           >
             <ChevronRight className="h-4 w-4" />
           </Button>
-          {!isToday && (
-            <Button size="sm" variant="ghost" onClick={() => setDay(istToday())}>Today</Button>
+          {periodEnd(view, day) < istToday() && (
+            <Button size="sm" variant="ghost" onClick={() => setDay(istToday())}>{view === "day" ? "Today" : view === "week" ? "This week" : "This month"}</Button>
           )}
         </div>
-        <PeoplePicker users={everyone} picked={picked} onToggle={toggle} onClear={() => setPicked([])} onPickActive={() => setPicked(everyone.filter((u) => u.activeBuckets > 0).map((u) => u.sub))} />
-        <Select value={hours} onChange={(e) => setHours(e.target.value as HoursKey)} className="h-9 w-40" aria-label="Hours">
-          {(Object.keys(HOURS) as HoursKey[]).map((k) => (
-            <option key={k} value={k}>{HOURS[k].label}</option>
-          ))}
-        </Select>
+        <PeoplePicker users={pickerUsers} picked={picked} onToggle={toggle} onClear={() => setPicked([])} onPickActive={() => setPicked(pickerUsers.filter((u) => u.activeBuckets > 0).map((u) => u.sub))} periodWord={view === "day" ? "this day" : `this ${view}`} />
+        {view === "day" && (
+          <Select value={hours} onChange={(e) => setHours(e.target.value as HoursKey)} className="h-9 w-40" aria-label="Hours">
+            {(Object.keys(HOURS) as HoursKey[]).map((k) => (
+              <option key={k} value={k}>{HOURS[k].label}</option>
+            ))}
+          </Select>
+        )}
         <label className="flex items-center gap-1.5 text-sm text-muted-foreground">
           <input type="checkbox" checked={hideIdle} onChange={(e) => setHideIdle(e.target.checked)} className="h-4 w-4 accent-brand-600" />
           Hide staff with no activity
@@ -206,6 +268,16 @@ export function ActivityMonitor() {
 
       {error && <Card className="border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive">{error}</Card>}
 
+      {view !== "day" ? (
+        <RangeSection
+          data={rangeFresh}
+          loading={loading}
+          picked={picked}
+          setPicked={setPicked}
+          onToggle={toggle}
+          hideIdle={hideIdle}
+        />
+      ) : (
       <div className={cn("space-y-4 transition-opacity", loading && data && "opacity-60")}>
         <div className="grid gap-3 sm:grid-cols-3">
           <StatTile
@@ -346,19 +418,21 @@ export function ActivityMonitor() {
           </Card>
         )}
       </div>
+      )}
     </div>
   );
 }
 
 /** Multi-select for people: a button that opens a checkbox list. */
 function PeoplePicker({
-  users, picked, onToggle, onClear, onPickActive,
+  users, picked, onToggle, onClear, onPickActive, periodWord,
 }: {
-  users: UserActivityRow[];
+  users: { sub: string; name: string; activeBuckets: number }[];
   picked: string[];
   onToggle: (sub: string) => void;
   onClear: () => void;
   onPickActive: () => void;
+  periodWord: string;
 }) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
@@ -395,7 +469,7 @@ function PeoplePicker({
         <div className="absolute left-0 z-20 mt-1 w-64 rounded-md border border-border bg-popover p-1 shadow-lg" role="listbox" aria-multiselectable>
           <div className="flex items-center justify-between gap-2 border-b border-border px-2 py-1.5 text-xs">
             <button type="button" onClick={onClear} className="text-brand-700 hover:underline">All staff</button>
-            <button type="button" onClick={onPickActive} className="text-brand-700 hover:underline">Only people active this day</button>
+            <button type="button" onClick={onPickActive} className="text-brand-700 hover:underline">Only people active {periodWord}</button>
           </div>
           <div className="max-h-72 overflow-y-auto py-1">
             {users.map((u) => (
@@ -408,6 +482,315 @@ function PeoplePicker({
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+function RangeSection({
+  data, loading, picked, setPicked, onToggle, hideIdle,
+}: {
+  data: ActivityRangeDTO | null;
+  loading: boolean;
+  picked: string[];
+  setPicked: (subs: string[]) => void;
+  onToggle: (sub: string) => void;
+  hideIdle: boolean;
+}) {
+  const everyone = useMemo(() => data?.users ?? [], [data]);
+  const chosen = useMemo(() => (picked.length ? everyone.filter((u) => picked.includes(u.sub)) : []), [everyone, picked]);
+  const scope = chosen.length ? chosen : everyone;
+  const rows = scope.filter((u) => !hideIdle || u.activeBuckets > 0);
+
+  const days = useMemo(() => data?.days ?? [], [data]);
+  const lastDay = data?.todayIndex == null ? days.length - 1 : data.todayIndex;
+  const perDay = useMemo(
+    () => days.map((_, i) => ({
+      n: scope.reduce((a, u) => a + u.perDay[i].n, 0),
+      people: scope.filter((u) => u.perDay[i].n > 0).length,
+    })),
+    [days, scope],
+  );
+  const actions = scope.reduce((a, u) => a + u.total, 0);
+  const activeStaff = scope.filter((u) => u.activeBuckets > 0).length;
+  const scopeLabel = chosen.length === 0 ? "All staff" : chosen.length === 1 ? chosen[0].name : `${chosen.length} people`;
+  const elapsed = Math.max(0, lastDay + 1);
+  let busiest = -1;
+  perDay.forEach((d, i) => { if (i <= lastDay && d.n > 0 && (busiest < 0 || d.n > perDay[busiest].n)) busiest = i; });
+  const period = data ? periodLabel(days) : "";
+  const kindWord = data?.kind === "month" ? "month" : "week";
+
+  return (
+    <div className={cn("space-y-4 transition-opacity", loading && data && "opacity-60")}>
+      <div className="grid gap-3 sm:grid-cols-3">
+        <StatTile label="Staff active" value={data ? `${activeStaff} of ${scope.length}` : "—"} note={`${scopeLabel} · at least one action this ${kindWord}`} />
+        <StatTile label="Actions logged" value={data ? actions.toLocaleString("en-IN") : "—"} note={elapsed ? `${scopeLabel} · about ${Math.round(actions / elapsed).toLocaleString("en-IN")} a day` : scopeLabel} />
+        <StatTile
+          label="Busiest day"
+          value={busiest >= 0 ? dayLabel(days[busiest], { weekday: "short", day: "numeric", month: "short" }) : "—"}
+          note={busiest >= 0 ? `${perDay[busiest].n.toLocaleString("en-IN")} actions · ${perDay[busiest].people} ${perDay[busiest].people === 1 ? "person" : "people"}` : "No actions logged"}
+        />
+      </div>
+
+      <Card className="p-4">
+        <h2 className="text-sm font-semibold text-foreground">Actions per day</h2>
+        <p className="mb-3 text-xs text-muted-foreground">{scopeLabel} · {period}</p>
+        {!data ? <div className="h-48" /> : <DayChart days={days} perDay={perDay} lastDay={lastDay} scope={scope} />}
+      </Card>
+
+      <Card className="p-4">
+        <div className="mb-3 flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-foreground">Active time per day</h2>
+            <p className="text-xs text-muted-foreground">
+              Darker means more 10-minute slots with an action that day. Click a row to add or remove that person.
+            </p>
+          </div>
+          <div className="flex items-center gap-3 text-xs text-muted-foreground">
+            <span className="flex items-center gap-1.5"><span className="inline-block h-2.5 w-4 rounded-sm" style={{ background: MARK }} /> Busy</span>
+            <span className="flex items-center gap-1.5"><span className="inline-block h-2.5 w-4 rounded-sm bg-slate-200 dark:bg-slate-700" /> Nothing</span>
+          </div>
+        </div>
+        {data && rows.length > 0 ? (
+          <DayHeatmap users={rows} days={days} lastDay={lastDay} onToggle={onToggle} />
+        ) : (
+          <p className="py-6 text-center text-sm text-muted-foreground">{data ? "No staff to show." : ""}</p>
+        )}
+      </Card>
+
+      {data && (
+        <Card className="overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 p-4 pb-2">
+            <h2 className="text-sm font-semibold text-foreground">Summary</h2>
+            <span className="text-xs text-muted-foreground">Tick people to compare them in the charts above.</span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="border-y border-border bg-muted/40 text-left text-xs">
+                <tr>
+                  <th className="w-8 px-3 py-2">
+                    <input
+                      type="checkbox"
+                      aria-label="Select everyone"
+                      checked={picked.length > 0 && picked.length === everyone.length}
+                      ref={(el) => { if (el) el.indeterminate = picked.length > 0 && picked.length < everyone.length; }}
+                      onChange={() => setPicked(picked.length === everyone.length ? [] : everyone.map((u) => u.sub))}
+                      className="h-4 w-4 accent-brand-600"
+                    />
+                  </th>
+                  {["Person", "Role", "Days active", "Active time", "Avg per active day", "Actions", "Busiest day"].map((h) => (
+                    <th key={h} className="px-3 py-2 font-semibold text-muted-foreground">{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {everyone.filter((u) => !hideIdle || u.activeBuckets > 0).map((u) => {
+                  const on = picked.includes(u.sub);
+                  const top = bestDay(u, lastDay);
+                  return (
+                    <tr key={u.sub} onClick={() => onToggle(u.sub)} className={cn("cursor-pointer hover:bg-muted/30", on && "bg-brand-50 dark:bg-brand-900/30")}>
+                      <td className="px-3 py-2" onClick={(e) => e.stopPropagation()}>
+                        <input type="checkbox" checked={on} onChange={() => onToggle(u.sub)} aria-label={`Select ${u.name}`} className="h-4 w-4 accent-brand-600" />
+                      </td>
+                      <td className="px-3 py-2 font-medium">{u.name}</td>
+                      <td className="px-3 py-2 text-muted-foreground">{ROLE_LABEL(u.role)}</td>
+                      <td className="px-3 py-2 tabular-nums">{u.activeDays} of {elapsed}</td>
+                      <td className="px-3 py-2 tabular-nums">{u.activeBuckets ? duration(u.activeBuckets) : "—"}</td>
+                      <td className="px-3 py-2 tabular-nums">{u.activeDays ? duration(Math.round(u.activeBuckets / u.activeDays)) : "—"}</td>
+                      <td className="px-3 py-2 tabular-nums">{u.total}</td>
+                      <td className="px-3 py-2 tabular-nums text-muted-foreground">
+                        {top >= 0 ? `${dayLabel(days[top], { weekday: "short", day: "numeric" })} · ${u.perDay[top].n}` : "—"}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <p className="px-4 py-2 text-[11px] text-muted-foreground">
+            Days are IST. Active time is counted in 10-minute slots, and only actions the activity log records count — reading leads or scrolling the board writes nothing.
+          </p>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+/** Index of the person's busiest day (by actions) among days that have happened, or -1. */
+function bestDay(u: RangeUserRow, lastDay: number): number {
+  let best = -1;
+  u.perDay.forEach((d, i) => { if (i <= lastDay && d.n > 0 && (best < 0 || d.n > u.perDay[best].n)) best = i; });
+  return best;
+}
+
+function DayChart({
+  days, perDay, lastDay, scope, height = 220,
+}: {
+  days: string[];
+  perDay: { n: number; people: number }[];
+  lastDay: number;
+  scope: RangeUserRow[];
+  height?: number;
+}) {
+  const [ref, width] = useWidth<HTMLDivElement>();
+  const [tip, setTip] = useState<Tip | null>(null);
+  const plotW = Math.max(0, width - AXIS_W);
+  const plotH = height - X_AXIS_H - 8;
+  const slotW = days.length ? plotW / days.length : 0;
+  const barW = Math.max(2, Math.min(40, slotW - 4));
+  const ticks = niceTicks(Math.max(0, ...perDay.map((d) => d.n)));
+  const top = ticks[ticks.length - 1] || 1;
+  const y = (v: number) => 8 + plotH - (v / top) * plotH;
+  // Long months can't fit every date; label the 1st and every 5th.
+  const labelEvery = slotW >= 34 ? 1 : slotW >= 18 ? 2 : 5;
+
+  return (
+    <div ref={ref} className="relative" onPointerLeave={() => setTip(null)}>
+      {width > 0 && (
+        <svg width={width} height={height} role="img" aria-label="Actions per day">
+          {ticks.map((t) => (
+            <g key={t}>
+              <line x1={AXIS_W} x2={width} y1={y(t)} y2={y(t)} className="stroke-border" strokeWidth={1} />
+              <text x={AXIS_W - 6} y={y(t)} dy="0.32em" textAnchor="end" className="fill-muted-foreground text-[10px] tabular-nums">{t}</text>
+            </g>
+          ))}
+          {days.map((d, i) => {
+            if (i > lastDay) return null;
+            const v = perDay[i].n;
+            const x = AXIS_W + i * slotW + (slotW - barW) / 2;
+            const h = plotH - (y(v) - 8);
+            const r = Math.min(4, barW / 2, h);
+            const showLabel = days.length <= 7 || i % labelEvery === 0;
+            return (
+              <g key={d}>
+                {v > 0 && (
+                  <path d={`M${x},${y(0)} v${-(h - r)} q0,${-r} ${r},${-r} h${barW - 2 * r} q${r},0 ${r},${r} v${h - r} z`} fill={MARK} />
+                )}
+                {showLabel && (
+                  <text x={AXIS_W + (i + 0.5) * slotW} y={height - 4} textAnchor="middle" className="fill-muted-foreground text-[10px]">
+                    {days.length <= 7 ? dayLabel(d, { weekday: "short", day: "numeric" }) : Number(d.slice(8))}
+                  </text>
+                )}
+                <rect
+                  x={AXIS_W + i * slotW}
+                  y={8}
+                  width={slotW}
+                  height={plotH}
+                  fill="transparent"
+                  onPointerMove={() => {
+                    const busy = scope
+                      .filter((u) => u.perDay[i].n > 0)
+                      .sort((a, b) => b.perDay[i].n - a.perDay[i].n)
+                      .map((u) => `${u.name}: ${u.perDay[i].n}`);
+                    setTip({
+                      x: AXIS_W + (i + 0.5) * slotW,
+                      y: y(v),
+                      value: `${v} action${v === 1 ? "" : "s"}`,
+                      title: dayLabel(d, { weekday: "long", day: "numeric", month: "short" }),
+                      lines: busy.slice(0, 6),
+                    });
+                  }}
+                />
+              </g>
+            );
+          })}
+        </svg>
+      )}
+      <Tooltip tip={tip} />
+    </div>
+  );
+}
+
+function DayHeatmap({
+  users, days, lastDay, onToggle,
+}: {
+  users: RangeUserRow[];
+  days: string[];
+  lastDay: number;
+  onToggle: (sub: string) => void;
+}) {
+  const [ref, width] = useWidth<HTMLDivElement>();
+  const [tip, setTip] = useState<Tip | null>(null);
+  const compact = width < 520;
+  const LABEL_W = compact ? 100 : 150;
+  const TOTAL_W = compact ? 46 : 64;
+  const nameMax = compact ? 13 : 20;
+  const trackW = Math.max(0, width - LABEL_W - TOTAL_W);
+  const cellW = days.length ? trackW / days.length : 0;
+  const gap = cellW > 14 ? 2 : 1;
+  const maxSlots = Math.max(1, ...users.flatMap((u) => u.perDay.map((d) => d.slots)));
+  const labelEvery = cellW >= 34 ? 1 : cellW >= 18 ? 2 : 5;
+  const height = users.length * ROW_H + X_AXIS_H;
+
+  return (
+    <div ref={ref} className="relative" onPointerLeave={() => setTip(null)}>
+      {width > 0 && (
+        <svg width={width} height={height} role="img" aria-label="Active time per day, per person">
+          {days.map((d, i) =>
+            days.length <= 7 || i % labelEvery === 0 ? (
+              <text key={d} x={LABEL_W + (i + 0.5) * cellW} y={height - 4} textAnchor="middle" className="fill-muted-foreground text-[10px]">
+                {days.length <= 7 ? dayLabel(d, { weekday: "short", day: "numeric" }) : Number(d.slice(8))}
+              </text>
+            ) : null,
+          )}
+          {users.map((u, row) => {
+            const top = row * ROW_H + 3;
+            const cellH = ROW_H - 6;
+            return (
+              <g key={u.sub} className="cursor-pointer" onClick={() => { setTip(null); onToggle(u.sub); }}>
+                <text x={0} y={top + cellH / 2} dy="0.32em" className="fill-foreground text-[12px]">
+                  {u.name.length > nameMax ? `${u.name.slice(0, nameMax - 1)}…` : u.name}
+                </text>
+                {days.map((d, i) => {
+                  if (i > lastDay) return null;
+                  const c = u.perDay[i];
+                  return (
+                    <g key={d}>
+                      <rect
+                        x={LABEL_W + i * cellW + gap / 2}
+                        y={top}
+                        width={Math.max(1, cellW - gap)}
+                        height={cellH}
+                        rx={3}
+                        className="fill-slate-200 dark:fill-slate-700"
+                      />
+                      {c.n > 0 && (
+                        <rect
+                          x={LABEL_W + i * cellW + gap / 2}
+                          y={top}
+                          width={Math.max(1, cellW - gap)}
+                          height={cellH}
+                          rx={3}
+                          fill={MARK}
+                          fillOpacity={0.25 + 0.75 * Math.min(1, c.slots / maxSlots)}
+                        />
+                      )}
+                      <rect
+                        x={LABEL_W + i * cellW}
+                        y={row * ROW_H}
+                        width={cellW}
+                        height={ROW_H}
+                        fill="transparent"
+                        onPointerMove={() =>
+                          setTip({
+                            x: LABEL_W + (i + 0.5) * cellW,
+                            y: top,
+                            value: c.n > 0 ? `${duration(c.slots)} active · ${c.n} action${c.n === 1 ? "" : "s"}` : "Nothing logged",
+                            title: `${u.name} · ${dayLabel(d, { weekday: "short", day: "numeric", month: "short" })}`,
+                          })
+                        }
+                      />
+                    </g>
+                  );
+                })}
+                <text x={width - 4} y={top + cellH / 2} dy="0.32em" textAnchor="end" className="fill-muted-foreground text-[11px] tabular-nums">
+                  {u.activeBuckets ? duration(u.activeBuckets) : "—"}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      )}
+      <Tooltip tip={tip} />
     </div>
   );
 }

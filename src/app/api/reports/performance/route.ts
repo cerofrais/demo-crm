@@ -1,9 +1,10 @@
 import { NextRequest } from "next/server";
-import type { Prisma } from "@prisma/client";
+import type { LeadSource, Prisma } from "@prisma/client";
 import { handle, ok, requireSession, ApiError } from "@/lib/api";
 import { can } from "@/lib/rbac";
 import { prisma } from "@/lib/prisma";
 import { resolveReportRange } from "@/lib/report-range";
+import { sourceWhere } from "@/lib/lead-source";
 
 export const dynamic = "force-dynamic";
 
@@ -28,7 +29,7 @@ export async function GET(req: NextRequest) {
     const source = req.nextUrl.searchParams.get("source") || undefined;
     const campaignLabel = req.nextUrl.searchParams.get("campaignLabel")?.trim() || undefined;
     const enquiryFilter = {
-      ...(source && { source: source as Prisma.EnquiryWhereInput["source"] }),
+      ...(source && sourceWhere<LeadSource>(source)),
       ...(campaignLabel && { campaignLabel: { contains: campaignLabel, mode: "insensitive" as const } }),
     };
     const hasEnquiryFilter = Object.keys(enquiryFilter).length > 0;

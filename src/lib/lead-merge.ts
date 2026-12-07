@@ -22,6 +22,7 @@ import type { Prisma, PrismaClient } from "@prisma/client";
 import { prisma } from "./prisma";
 import { ApiError } from "./api";
 import { syncEnquiryTags } from "./tags-service";
+import { moveClinicalForms, NOT_A_CLINICAL_ATTACHMENT } from "./clinical-forms/ownership";
 import { logger } from "./logger";
 
 export interface MergePreview {
@@ -41,7 +42,8 @@ export interface MergeResult extends MergePreview {
 }
 
 /** Guest columns worth carrying across when the survivor has none. */
-export const GUEST_FIELDS = ["phone", "email", "city", "gender", "dateOfBirth", "businessName", "businessRole"] as const;
+// uhid is here so a person's health ID follows them onto the surviving card.
+export const GUEST_FIELDS = ["phone", "email", "city", "gender", "dateOfBirth", "businessName", "businessRole", "uhid"] as const;
 type GuestField = (typeof GUEST_FIELDS)[number];
 
 /**
@@ -125,7 +127,7 @@ export async function mergeLeads(input: {
       tx.call.findMany({ where: scope as Prisma.CallWhereInput, select: { id: true } }),
       tx.note.findMany({ where: { enquiryId: source.id }, select: { id: true } }),
       tx.task.findMany({ where: { enquiryId: source.id }, select: { id: true } }),
-      tx.document.findMany({ where: scope as Prisma.DocumentWhereInput, select: { id: true } }),
+      tx.document.findMany({ where: scope as Prisma.DocumentWhereInput, select: { id: true, clinicalFormId: true } }),
       tx.activity.findMany({ where: scope as Prisma.ActivityWhereInput, select: { id: true } }),
       tx.aiDecision.findMany({ where: scope as Prisma.AiDecisionWhereInput, select: { id: true } }),
     ]);
@@ -135,13 +137,25 @@ export async function mergeLeads(input: {
     const healthIds = sameGuest
       ? []
       : (await tx.healthProfile.findMany({ where: { guestId: source.guestId }, select: { id: true } })).map((r) => r.id);
+    const clinicalFormIds = sameGuest
+      ? []
+      : (await tx.clinicalForm.findMany({ where: { guestId: source.guestId }, select: { id: true } })).map((r) => r.id);
 
     const to = { guestId: target.guestId, enquiryId: target.id };
     await tx.message.updateMany({ where: { id: { in: msgIds.map((r) => r.id) } }, data: to });
     await tx.call.updateMany({ where: { id: { in: callIds.map((r) => r.id) } }, data: to });
     await tx.note.updateMany({ where: { id: { in: noteIds.map((r) => r.id) } }, data: { enquiryId: target.id } });
     await tx.task.updateMany({ where: { id: { in: taskIds.map((r) => r.id) } }, data: { enquiryId: target.id } });
-    await tx.document.updateMany({ where: { id: { in: docIds.map((r) => r.id) } }, data: to });
+    await tx.document.updateMany({
+      where: { id: { in: docIds.map((r) => r.id) }, ...NOT_A_CLINICAL_ATTACHMENT },
+      data: to,
+    });
+    // A file on a clinical form follows the person, not the lead: giving it the
+    // surviving lead's id would let a purge of that lead destroy it.
+    await tx.document.updateMany({
+      where: { id: { in: docIds.filter((r) => r.clinicalFormId).map((r) => r.id) } },
+      data: { guestId: target.guestId },
+    });
     await tx.activity.updateMany({ where: { id: { in: actIds.map((r) => r.id) } }, data: to });
     await tx.aiDecision.updateMany({ where: { id: { in: aiIds.map((r) => r.id) } }, data: to });
     if (membershipIds.length) {
@@ -150,6 +164,7 @@ export async function mergeLeads(input: {
     if (healthIds.length) {
       await tx.healthProfile.updateMany({ where: { id: { in: healthIds } }, data: { guestId: target.guestId } });
     }
+    await moveClinicalForms(tx, clinicalFormIds, target.guestId);
 
     // Identity: a phone or email the survivor lacks moves across. Cleared from
     // the source first — both columns are unique, including on soft-deleted
@@ -164,7 +179,7 @@ export async function mergeLeads(input: {
       if (Object.keys(take).length) {
         const clear: Partial<Record<GuestField, null>> = {};
         for (const field of Object.keys(take) as GuestField[]) {
-          if (field === "phone" || field === "email") clear[field] = null;
+          if (field === "phone" || field === "email" || field === "uhid") clear[field] = null;
         }
         if (Object.keys(clear).length) {
           await tx.guest.update({ where: { id: source.guestId }, data: clear as Prisma.GuestUpdateInput });
@@ -214,7 +229,10 @@ export async function mergeLeads(input: {
         movedActivityIds: actIds.map((r) => r.id),
         movedAiDecisionIds: aiIds.map((r) => r.id),
         movedMembershipIds: membershipIds,
-        movedHealthProfileIds: healthIds,
+        // Every moved MEDICAL row: pre-arrival records and clinical forms. The
+        // two share this list (their ids are UUIDs, so an undo can offer it to
+        // both tables and each takes only its own) rather than adding a column.
+        movedHealthProfileIds: [...healthIds, ...clinicalFormIds],
         guestFieldsMoved: guestFieldsMoved as Prisma.InputJsonValue,
         mergedBySub: input.actor.sub,
         mergedByName: input.actor.name,
@@ -275,7 +293,14 @@ export async function undoLeadMerge(mergeId: string, actor: { sub: string; role:
     await tx.call.updateMany({ where: { id: { in: merge.movedCallIds } }, data: back });
     await tx.note.updateMany({ where: { id: { in: merge.movedNoteIds } }, data: { enquiryId: merge.sourceEnquiryId } });
     await tx.task.updateMany({ where: { id: { in: merge.movedTaskIds } }, data: { enquiryId: merge.sourceEnquiryId } });
-    await tx.document.updateMany({ where: { id: { in: merge.movedDocumentIds } }, data: back });
+    await tx.document.updateMany({
+      where: { id: { in: merge.movedDocumentIds }, ...NOT_A_CLINICAL_ATTACHMENT },
+      data: back,
+    });
+    await tx.document.updateMany({
+      where: { id: { in: merge.movedDocumentIds }, NOT: NOT_A_CLINICAL_ATTACHMENT },
+      data: { guestId: merge.sourceGuestId, enquiryId: null },
+    });
     await tx.activity.updateMany({ where: { id: { in: merge.movedActivityIds } }, data: back });
     await tx.aiDecision.updateMany({ where: { id: { in: merge.movedAiDecisionIds } }, data: back });
     if (merge.movedMembershipIds.length) {
@@ -283,6 +308,13 @@ export async function undoLeadMerge(mergeId: string, actor: { sub: string; role:
     }
     if (merge.movedHealthProfileIds.length) {
       await tx.healthProfile.updateMany({ where: { id: { in: merge.movedHealthProfileIds } }, data: { guestId: merge.sourceGuestId } });
+      // The same list holds the clinical forms that moved (see mergeLeads).
+      // Files attached to them since the merge go back with them.
+      const forms = await tx.clinicalForm.findMany({
+        where: { id: { in: merge.movedHealthProfileIds } },
+        select: { id: true },
+      });
+      await moveClinicalForms(tx, forms.map((r) => r.id), merge.sourceGuestId);
     }
 
     // Identity goes back the way it came: off the survivor first, because the
@@ -291,7 +323,7 @@ export async function undoLeadMerge(mergeId: string, actor: { sub: string; role:
     const fields = Object.keys(moved) as GuestField[];
     if (fields.length) {
       const clear: Record<string, null> = {};
-      for (const f of fields) if (f === "phone" || f === "email") clear[f] = null;
+      for (const f of fields) if (f === "phone" || f === "email" || f === "uhid") clear[f] = null;
       if (Object.keys(clear).length) {
         await tx.guest.update({ where: { id: merge.targetGuestId }, data: clear as Prisma.GuestUpdateInput });
       }

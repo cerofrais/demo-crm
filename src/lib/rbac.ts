@@ -3,6 +3,7 @@
  * Keycloak realm roles map to CRM app roles; permissions are derived from role.
  * Used in middleware (route gating), API handlers, and to filter the sidebar.
  */
+import { isFeatureEnabled, type FeatureName } from "./features";
 
 export type AppRole =
   | "ADMIN"
@@ -45,6 +46,14 @@ export type Permission =
   | "leads.consultationOnly" // sees only leads currently in doctor_consultation, org-wide
   | "leads.viewAllStages" // Doctor Admin: sees every column, but still only WORKS its own
   | "leads.doctorDecision" // record Accept/Reject/Needs-phone-consult on a consultation-stage lead — doctor only
+  | "leads.consultationDone" // mark the phone consultation a doctor asked for as held
+  // Join two leads that turn out to be the same person (a guest who wrote
+  // in from two numbers), move them through the pipeline as one, and put
+  // them under a single owner. Its own permission rather than leads.manage
+  // because Doctor needs it and deliberately does not hold leads.manage —
+  // and because reassigning somebody else's lead is a bigger step than
+  // working your own, so it is worth being able to withdraw on its own.
+  | "leads.link"
   | "leads.delete" // delete a lead ticket — admin only
   | "leads.viewDeleted" // read the deleted-lead archive without being able to purge it
   | "leads.viewStaffLane" // see the admin-only Staff parking column
@@ -86,10 +95,44 @@ export type Permission =
   | "whatsapp.manage" // onboard/manage WhatsApp numbers — admin only
   | "whatsapp.view" // see connected numbers without onboarding/reconnecting/deleting
   | "lead-assignment.view" // see routing config without changing it
-  | "templates.view"; // see message templates without creating/editing/deleting
+  | "templates.view" // see message templates without creating/editing/deleting
+  // Rooms: every role can see who is in which room (reception, doctors and
+  // sales all need to know); changing a room, booking a stay, taking payment
+  // and emailing the client is Front Office, Sales, Manager and Admin until the
+  // Permissions page says otherwise. Billing details (GSTIN, bank account) are
+  // Admin alone.
+  | "rooms.view"
+  | "rooms.manage"
+  | "rooms.settings"
+  // Each of these screens has a permission of its own, so the Role matrix can
+  // switch it on or off without touching anything else a role holds.
+  | "analytics.view"
+  | "analytics.manage" // change the shared dashboards — needs analytics.view too
+  | "clinical.view" // READ and print the in-stay clinical forms
+  | "clinical.edit" // fill, change and sign off clinical forms, attach scans
+  | "visits.view" // the Visit History page
+  | "visits.onLead" // a guest's past visits on the lead's Details tab
+  | "visits.export" // the guest list's free-text notes, and the CSV download
+  | "visits.edit" // correct a Visit History row; changing a booked room or dates also needs rooms.manage
+  | "uhid.issue" // the "Issue UHID" button; check-in issues one regardless
+  | "uhid.edit"; // correct a UHID already given — admin only unless granted
 
 const PERMISSIONS: Record<AppRole, Permission[]> = {
   ADMIN: [
+    "analytics.view",
+    "analytics.manage",
+    "clinical.view",
+    "clinical.edit",
+    "visits.view",
+    "visits.onLead",
+    "visits.export",
+    "visits.edit",
+    "uhid.issue",
+    "uhid.edit",
+    "rooms.view",
+    "rooms.manage",
+    "rooms.settings",
+    "leads.link",
     "dashboard.view",
     "leads.view",
     "guests.view",
@@ -119,6 +162,16 @@ const PERMISSIONS: Record<AppRole, Permission[]> = {
     "messaging.viewStatus",
   ],
   MANAGER: [
+    "analytics.view",
+    "analytics.manage",
+    "visits.view",
+    "visits.onLead",
+    "visits.export",
+    "visits.edit",
+    "uhid.issue",
+    "rooms.view",
+    "rooms.manage",
+    "leads.link",
     "dashboard.view",
     "leads.view",
     "guests.view",
@@ -143,6 +196,13 @@ const PERMISSIONS: Record<AppRole, Permission[]> = {
   // column, org-wide (not scoped to any single doctor's own leads — there's
   // no per-doctor assignment concept on Enquiry).
   DOCTOR: [
+    "clinical.view",
+    "clinical.edit",
+    "visits.view",
+    "visits.onLead",
+    "uhid.issue",
+    "rooms.view",
+    "leads.link",
     "health.view",
     "health.edit",
     "documents.medical",
@@ -151,6 +211,10 @@ const PERMISSIONS: Record<AppRole, Permission[]> = {
     "guests.view",
     "leads.consultationOnly",
     "leads.doctorDecision",
+    "leads.consultationDone",
+    // Hear the calls made to a guest — what was said about their health and
+    // their plans before the consultation. The Calls report stays closed.
+    "calls.recording",
     // Same email/WhatsApp/call capability Manager has — canSendEmail()
     // already granted Doctor unrestricted email; this brings WhatsApp,
     // click-to-call, message edit/delete, and the template picker in line
@@ -169,6 +233,13 @@ const PERMISSIONS: Record<AppRole, Permission[]> = {
   // imply being able to edit one, which is why canViewLeadStage and
   // canWorkLeadStage are separate functions.
   DOCTORADMIN: [
+    "clinical.view",
+    "clinical.edit",
+    "visits.view",
+    "visits.onLead",
+    "uhid.issue",
+    "rooms.view",
+    "leads.link",
     "health.view",
     "health.edit",
     "documents.medical",
@@ -181,11 +252,19 @@ const PERMISSIONS: Record<AppRole, Permission[]> = {
     "leads.consultationOnly",
     "leads.viewAllStages",
     "leads.doctorDecision",
+    "leads.consultationDone",
+    // Hear the calls made to a guest — what was said about their health and
+    // their plans before the consultation. The Calls report stays closed.
+    "calls.recording",
     "messaging.send",
     "messaging.broadcast",
     "messaging.cloudApi",
   ],
   RECEPTION: [
+    "visits.view",
+    "visits.onLead",
+    "rooms.view",
+    "rooms.manage",
     "leads.view",
     "guests.view",
     "leads.ownOnly",
@@ -203,6 +282,9 @@ const PERMISSIONS: Record<AppRole, Permission[]> = {
   // No "guests.view": Sales works leads, not the guest directory — keeps
   // their nav to Leads / Tasks / Reports (+ Resources, Settings).
   SALES: [
+    "visits.onLead",
+    "rooms.view",
+    "rooms.manage",
     "leads.view",
     "leads.ownOnly",
     "leads.preBookingOnly",
@@ -216,7 +298,7 @@ const PERMISSIONS: Record<AppRole, Permission[]> = {
   // click-to-call. Deliberately WITHOUT messaging.broadcast: replying to one
   // guest and mass-mailing the entire directory are very different powers,
   // and only the first was asked for.
-  STAFF: ["leads.view", "guests.view", "documents.operational", "messaging.send"],
+  STAFF: ["leads.view", "guests.view", "documents.operational", "messaging.send", "rooms.view", "visits.view", "visits.onLead"],
   // Read-only across the WHOLE app — every read permission that exists, and
   // none that writes: no ".manage"/"ownOnly"/"delete"/"send"/".edit".
   //
@@ -227,6 +309,12 @@ const PERMISSIONS: Record<AppRole, Permission[]> = {
   // saves or deletes one, and it does not hold that. If the medical grant is
   // ever withdrawn, drop those two lines — nothing else here depends on them.
   VIEWER: [
+    "analytics.view",
+    "clinical.view",
+    "visits.view",
+    "visits.onLead",
+    "visits.export",
+    "rooms.view",
     "dashboard.view",
     "leads.view",
     "leads.viewAllStages",
@@ -252,12 +340,46 @@ const PERMISSIONS: Record<AppRole, Permission[]> = {
 };
 
 /**
- * The permissions a single role grants, for display. `can()` remains the only
- * thing that should ever be used to make an access decision — this is a copy
- * so a caller can't mutate the table that authorization reads from.
+ * Per-role lists an admin has changed, when any. Hydrated from the database
+ * by lib/role-permissions.ts before any request is authorized — see auth().
+ *
+ * Held here, as a module-level value `can()` can read synchronously, because
+ * `can()` is called from ~120 server files and making it async would mean
+ * touching every one. It is deliberately NOT exported for writing except
+ * through setPermissionOverrides, so there is one way in.
+ */
+let OVERRIDES: Partial<Record<AppRole, Permission[]>> = {};
+
+/**
+ * Replace the overrides the next `can()` will see.
+ *
+ * ADMIN is dropped whatever is passed. An administrator who unticked
+ * users.manage would lock every administrator out of the page that could put
+ * it back, and no confirmation dialog makes that recoverable.
+ */
+export function setPermissionOverrides(next: Partial<Record<AppRole, Permission[]>>): void {
+  const { ADMIN: _ignored, ...rest } = next;
+  OVERRIDES = rest;
+}
+
+/** True when this role's list has been changed from the built-in one. */
+export function isRoleOverridden(role: AppRole): boolean {
+  return OVERRIDES[role] !== undefined;
+}
+
+/** The built-in list, ignoring any override — what "reset" restores. */
+export function defaultPermissionsFor(role: AppRole): Permission[] {
+  return [...(PERMISSIONS[role] ?? [])];
+}
+
+/**
+ * The permissions a single role grants right now, for display. `can()`
+ * remains the only thing that should ever be used to make an access
+ * decision — this is a copy so a caller can't mutate the table that
+ * authorization reads from.
  */
 export function permissionsFor(role: AppRole): Permission[] {
-  return [...(PERMISSIONS[role] ?? [])];
+  return [...(OVERRIDES[role] ?? PERMISSIONS[role] ?? [])];
 }
 
 /** Every role in the system, in the order the permissions matrix shows them. */
@@ -273,7 +395,9 @@ export const ALL_ROLES: AppRole[] = [
 ];
 
 export function can(roles: AppRole[], perm: Permission): boolean {
-  return roles.some((r) => PERMISSIONS[r]?.includes(perm));
+  // An override replaces that role's list outright; a role without one keeps
+  // the built-in list. Several roles still OR together, as before.
+  return roles.some((r) => (OVERRIDES[r] ?? PERMISSIONS[r])?.includes(perm));
 }
 
 /** True if the role set holds ANY of the listed permissions. */
@@ -385,37 +509,56 @@ export interface NavItem {
   /** Any ONE of these reveals the item — most items have a single manage
    *  permission; a few also accept a read-only "*.view" counterpart. */
   perm: Permission | Permission[];
+  /** The switch in config/features.json that has to be on for this item to
+   *  appear at all. Permission answers "may this person see it", the feature
+   *  flag answers "is this part of the product switched on" — both must pass,
+   *  and the flag is checked first because an off feature is off for Admins
+   *  too. */
+  feature: FeatureName;
 }
 
 export const NAV: NavItem[] = [
-  { href: "/dashboard", label: "Dashboard", icon: "LayoutDashboard", perm: "dashboard.view" },
-  { href: "/leads", label: "Leads", icon: "Users", perm: "leads.view" },
-  { href: "/guests", label: "Guests", icon: "UserSearch", perm: "guests.view" },
-  { href: "/tasks", label: "Tasks", icon: "ListTodo", perm: "leads.view" },
-  { href: "/health", label: "Health Records", icon: "HeartPulse", perm: "health.view" },
-  { href: "/packages", label: "Packages", icon: "Package", perm: ["packages.manage", "packages.view"] },
-  { href: "/referrals", label: "Referrals", icon: "Ticket", perm: ["referrals.manage", "referrals.view"] },
-  { href: "/resources", label: "Resources", icon: "FolderOpen", perm: "documents.operational" },
-  { href: "/reports", label: "Reports", icon: "BarChart3", perm: "reports.own" },
-  { href: "/calls", label: "Calls", icon: "Phone", perm: "reports.allStaff" },
-  { href: "/activity", label: "Activity Log", icon: "History", perm: "reports.allStaff" },
-  { href: "/deleted", label: "Deleted Leads", icon: "Trash2", perm: ["leads.delete", "leads.viewDeleted"] },
-  { href: "/ai-decisions", label: "AI Audit", icon: "ShieldCheck", perm: "ai.audit" },
-  { href: "/ask-db", label: "Ask the Database", icon: "Database", perm: "db.query" },
-  { href: "/users", label: "Users", icon: "UserCog", perm: ["users.manage", "users.view"] },
-  { href: "/permissions", label: "Permissions", icon: "ShieldCheck", perm: "users.manage" },
-  { href: "/whatsapp-numbers", label: "WhatsApp Numbers", icon: "MessageCircle", perm: ["whatsapp.manage", "whatsapp.view"] },
-  { href: "/autoreplies", label: "Auto-Reply", icon: "Bot", perm: ["whatsapp.manage", "whatsapp.view"] },
+  { href: "/dashboard", label: "Dashboard", icon: "LayoutDashboard", perm: "dashboard.view", feature: "dashboard" },
+  // Org-wide numbers, broken down however the saved dashboards ask. Changing a
+  // dashboard also needs analytics.manage.
+  { href: "/analytics", label: "Analytics", icon: "PieChart", perm: "analytics.view", feature: "analytics" },
+  { href: "/leads", label: "Leads", icon: "Users", perm: "leads.view", feature: "leads" },
+  { href: "/guests", label: "Guests", icon: "UserSearch", perm: "guests.view", feature: "guests" },
+  // Under /guests, with its own route guard below.
+  { href: "/guests/visits", label: "Visit History", icon: "CalendarCheck", perm: "visits.view", feature: "guests" },
+  { href: "/tasks", label: "Tasks", icon: "ListTodo", perm: "leads.view", feature: "tasks" },
+  // Two sections with a permission each: pre-arrival records and clinical forms.
+  { href: "/health", label: "Health Records", icon: "HeartPulse", perm: ["health.view", "clinical.view"], feature: "health" },
+  { href: "/rooms", label: "Rooms", icon: "BedDouble", perm: "rooms.view", feature: "rooms" },
+  { href: "/packages", label: "Packages", icon: "Package", perm: ["packages.manage", "packages.view"], feature: "packages" },
+  { href: "/referrals", label: "Referrals", icon: "Ticket", perm: ["referrals.manage", "referrals.view"], feature: "referrals" },
+  { href: "/resources", label: "Resources", icon: "FolderOpen", perm: "documents.operational", feature: "resources" },
+  { href: "/reports", label: "Reports", icon: "BarChart3", perm: "reports.own", feature: "reports" },
+  { href: "/calls", label: "Calls", icon: "Phone", perm: "reports.allStaff", feature: "calls" },
+  { href: "/activity", label: "Activity Log", icon: "History", perm: "reports.allStaff", feature: "activity" },
+  { href: "/deleted", label: "Deleted Leads", icon: "Trash2", perm: ["leads.delete", "leads.viewDeleted"], feature: "deletedLeads" },
+  { href: "/ai-decisions", label: "AI Audit", icon: "ShieldCheck", perm: "ai.audit", feature: "aiAudit" },
+  { href: "/ask-db", label: "Ask the Database", icon: "Database", perm: "db.query", feature: "askDatabase" },
+  { href: "/users", label: "Users", icon: "UserCog", perm: ["users.manage", "users.view"], feature: "users" },
+  { href: "/permissions", label: "Permissions", icon: "ShieldCheck", perm: "users.manage", feature: "permissions" },
+  { href: "/whatsapp-numbers", label: "WhatsApp Numbers", icon: "MessageCircle", perm: ["whatsapp.manage", "whatsapp.view"], feature: "whatsappNumbers" },
+  { href: "/autoreplies", label: "Auto-Reply", icon: "Bot", perm: ["whatsapp.manage", "whatsapp.view"], feature: "autoReply" },
   // messaging.viewStatus ONLY (Admin/Manager/Viewer). NOT messaging.send or
   // messaging.broadcast: Front Office, Sales and the Doctor roles all send
   // and broadcast, and this page exposes every campaign the org has ever
   // run — recipient lists, message bodies and who sent them — which is a
   // reporting view, not a sending tool.
-  { href: "/broadcast-status", label: "Broadcast Status", icon: "Send", perm: "messaging.viewStatus" },
-  { href: "/lead-assignment", label: "Lead Assignment", icon: "Shuffle", perm: ["leads.manage", "lead-assignment.view"] },
-  { href: "/sheet-check", label: "Lead Sheet Check", icon: "FileCheck", perm: ["leads.manage", "lead-assignment.view"] },
-  { href: "/message-templates", label: "Message Templates", icon: "LayoutTemplate", perm: ["leads.manage", "templates.view"] },
-  { href: "/settings", label: "Settings", icon: "Settings", perm: "leads.view" },
+  { href: "/broadcast-status", label: "Broadcast Status", icon: "Send", perm: "messaging.viewStatus", feature: "broadcastStatus" },
+  { href: "/lead-assignment", label: "Lead Assignment", icon: "Shuffle", perm: ["leads.manage", "lead-assignment.view"], feature: "leadAssignment" },
+  { href: "/sheet-check", label: "Lead Sheet Check", icon: "FileCheck", perm: ["leads.manage", "lead-assignment.view"], feature: "sheetCheck" },
+  { href: "/message-templates", label: "Message Templates", icon: "LayoutTemplate", perm: ["leads.manage", "templates.view"], feature: "messageTemplates" },
+  // Attendance mirrors TeamOffice (etimeoffice.com), the service the team
+  // already clocks in and out on. reports.allStaff, not a new permission:
+  // the page shows every employee's presence, which is exactly the "see the
+  // whole org's numbers" reach that permission already governs for Calls and
+  // the Activity Log.
+  { href: "/attendance", label: "Attendance", icon: "CalendarCheck", perm: "reports.allStaff", feature: "attendance" },
+  { href: "/settings", label: "Settings", icon: "Settings", perm: "leads.view", feature: "settings" },
 ];
 
 function hasNavPerm(roles: AppRole[], perm: Permission | Permission[]): boolean {
@@ -423,11 +566,25 @@ function hasNavPerm(roles: AppRole[], perm: Permission | Permission[]): boolean 
 }
 
 export function navFor(roles: AppRole[]): NavItem[] {
-  // Settings is available to every authenticated user; everything else is
-  // gated by its permission.
+  // Feature flag first, then permission. A switched-off feature is off for
+  // everybody — an Admin should not see a nav entry for something the
+  // deployment does not have — so the flag is not something a permission can
+  // override. Settings is then available to every authenticated user;
+  // everything else is gated by its permission.
   return NAV.filter(
-    (item) => item.href === "/settings" || hasNavPerm(roles, item.perm),
+    (item) =>
+      isFeatureEnabled(item.feature) &&
+      (item.href === "/settings" || hasNavPerm(roles, item.perm)),
   );
+}
+
+/** The feature a path belongs to, for middleware and page-level gating.
+ *  Longest match wins, so /attendance/0042 resolves to the attendance flag. */
+export function featureForPath(pathname: string): FeatureName | null {
+  const match = NAV.filter(
+    (item) => pathname === item.href || pathname.startsWith(item.href + "/"),
+  ).sort((a, b) => b.href.length - a.href.length)[0];
+  return match?.feature ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -529,8 +686,11 @@ export function readableDocCategories(roles: AppRole[]): DocCategory[] {
 /** Route prefixes that require a permission — any ONE of a list (used by middleware). */
 export const ROUTE_GUARDS: Array<{ prefix: string; perm: Permission | Permission[] }> = [
   { prefix: "/dashboard", perm: "dashboard.view" },
+  { prefix: "/analytics", perm: "analytics.view" },
   { prefix: "/guests", perm: "guests.view" },
-  { prefix: "/health", perm: "health.view" },
+  { prefix: "/guests/visits", perm: "visits.view" },
+  { prefix: "/health", perm: ["health.view", "clinical.view"] },
+  { prefix: "/rooms", perm: "rooms.view" },
   { prefix: "/packages", perm: ["packages.manage", "packages.view"] },
   { prefix: "/referrals", perm: ["referrals.manage", "referrals.view"] },
   { prefix: "/ai-decisions", perm: "ai.audit" },
