@@ -12,8 +12,8 @@
  */
 import type { AttendanceStatus } from "@prisma/client";
 import { DEMO_USERS } from "@/lib/demo/seed";
-import { dailyBreakdown, monthlySeries, parseMetric, topBy, type DayFacts } from "./analytics";
-import type { AttendanceAnalytics, AttendanceView } from "./service";
+import { dailyBreakdown, monthlySeries, parseMetric, personStats, topBy, type DayFacts } from "./analytics";
+import type { AttendanceAnalytics, AttendanceView, EmployeeDayView, EmployeeMonthView } from "./service";
 
 /** One department per handful of people, so the breakdown has rows. */
 const DEPARTMENTS = ["Front office", "Therapy", "Kitchen", "Housekeeping"];
@@ -161,5 +161,78 @@ export function demoAttendanceAnalytics(input: { date: string; month?: string; m
       absent: topBy(ranked, (d) => d.status === "absent"),
       noPunchPeople: 0,
     },
+  };
+}
+
+/** One person's month, for the drill-down the daily table links into. */
+export function demoEmployeeMonth(empCode: string, month?: string): EmployeeMonthView {
+  const all = rows().filter((r) => r.empCode === empCode);
+  const months = [...new Set(all.map((r) => r.day.slice(0, 7)))].sort();
+  const ym = /^\d{4}-\d{2}$/.test(month ?? "") ? month! : months[months.length - 1] ?? new Date().toISOString().slice(0, 7);
+  const person = all[0];
+
+  const dayView = (r: (typeof all)[number]): EmployeeDayView => {
+    const status = toStatus(r.status);
+    const late = Boolean(r.firstIn && r.firstIn > "09:15");
+    return {
+      date: r.day,
+      status,
+      late,
+      earlyOut: Boolean(r.lastOut && r.lastOut < "17:30"),
+      inAt: clockToDate(r.day, r.firstIn),
+      outAt: clockToDate(r.day, r.lastOut),
+      workedMinutes: r.minutes || null,
+      overtimeMinutes: r.minutes > 540 ? r.minutes - 540 : null,
+      workedOnOffDay: false,
+      remark: null,
+    };
+  };
+  const statsFor = (ms: string) =>
+    personStats(
+      all
+        .filter((r) => r.day.startsWith(ms))
+        .map((r) => {
+          const toMin = (hhmm: string | null) => (hhmm ? Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5)) : null);
+          return {
+            date: r.day,
+            status: toStatus(r.status),
+            late: Boolean(r.firstIn && r.firstIn > "09:15"),
+            earlyOut: Boolean(r.lastOut && r.lastOut < "17:30"),
+            workedOnOffDay: false,
+            inMinutes: toMin(r.firstIn),
+            outMinutes: toMin(r.lastOut),
+            workedMinutes: r.minutes || null,
+            overtimeMinutes: r.minutes > 540 ? r.minutes - 540 : null,
+            noPunchRecord: !r.firstIn && !r.lastOut,
+          };
+        }),
+    );
+
+  return {
+    employee: person
+      ? {
+          empCode,
+          name: person.name,
+          active: true,
+          department: deptOf(empCode),
+          designation: null,
+          mobile: null,
+          shift: "09:00 – 18:00",
+          dateOfJoining: null,
+          doesNotPunch: false,
+        }
+      : null,
+    month: ym,
+    source: {
+      freshness: "cached",
+      syncedAt: new Date(),
+      error: null,
+      message: "Read from this demo's own data — there is no TeamOffice device behind it.",
+    },
+    days: all.filter((r) => r.day.startsWith(ym)).sort((a, b) => (a.day < b.day ? -1 : 1)).map(dayView),
+    stats: statsFor(ym),
+    // Newest first, as the page's history table expects.
+    history: months.slice().reverse().map((m) => ({ month: m, stats: statsFor(m) })),
+    range: { first: months[0] ?? null, last: months[months.length - 1] ?? null },
   };
 }

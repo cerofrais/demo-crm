@@ -20,7 +20,7 @@ import {
   type Ranked,
   type SeriesPoint,
 } from "./analytics";
-import { demoAttendanceAnalytics, demoAttendanceView } from "./demo-view";
+import { demoAttendanceAnalytics, demoAttendanceView, demoEmployeeMonth } from "./demo-view";
 
 /** DEMO BRANCH: there is no database and no biometric device behind this
  *  build, so the two views below come from the demo store. */
@@ -352,6 +352,7 @@ function personDay(d: StoredDay): PersonDay {
 /** One person's month — plus every month before it — from our tables. History
  *  only exists here: the portal's dashboard describes today and nothing else. */
 export async function getEmployeeMonth(empCode: string, month?: string): Promise<EmployeeMonthView> {
+  if (IS_DEMO) return demoEmployeeMonth(empCode, month);
   const ym = /^\d{4}-\d{2}$/.test(month ?? "") ? month! : istDate().slice(0, 7);
 
   const employee = await prisma.attendanceEmployee.findUnique({

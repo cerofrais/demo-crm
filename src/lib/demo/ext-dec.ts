@@ -1039,7 +1039,12 @@ export function registerDecRoutes({ on, ok, currentUser }: ExtRouteApi) {
     const d = dec();
     // The real sync pulls the biometric device; here it reports the rows it
     // already holds, so the page's "last run" reads truthfully.
-    return ok({ ran: true, at: nowIso(), daysSeen: new Set(d.attendance.map((a) => a.day)).size, rowsWritten: d.attendance.length, corrected: 0 });
+    return ok({
+      ok: true,
+      error: null,
+      daysUpserted: new Set(d.attendance.map((a) => a.day)).size,
+      connection: { ok: true, detail: "This demo holds its own attendance; there is no TeamOffice device to reach." },
+    });
   });
 
   on("GET", "/api/billing-settings", () => ok(dec().billing));
